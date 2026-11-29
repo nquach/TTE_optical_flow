@@ -1,0 +1,25 @@
+# Python >= 3.10.
+# On a TPU VM, also install torch_xla matching this torch: pip install torch_xla[tpu]
+deepflow-pytorch @ git+https://github.com/nquach/deepflow_pytorch
+fast_qrs_detector
+h5py
+imageio
+imageio-ffmpeg
+matplotlib
+neurokit2
+numpy
+# The analysis scripts use this wheel. flow_backend='opencv' in calculate_OF.py
+# needs opencv-contrib-python instead (the two wheels conflict).
+opencv-python
+peakutils
+pillow
+polars
+pydicom
+# extract_rwave_gif_ecg.py also needs the tesseract binary (conda install -c conda-forge tesseract).
+pytesseract
+scikit-image
+scipy
+shapely
+torch
+tqdm
+tsmoothie
