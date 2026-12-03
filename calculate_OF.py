@@ -6,6 +6,7 @@ dependencies are numpy, torch, h5py, pydicom, scipy, and deepflow-pytorch
 checkout, if present, is used instead of the installed package.
 """
 
+import argparse
 import gc
 import importlib.util
 import json
@@ -824,13 +825,99 @@ def load_segmentor(checkpoint_dir=None, device=None):
 	return model.to(device).eval(), device
 
 
+_REQUIRED_CONFIG_KEYS = ('dcm_folder', 'save_folder')
+_PROCESS_DEFAULTS = {
+	'nchunks': 10,
+	'chunk_index': 0,
+	'mode': 'A4C',
+	'bkgd_comp': 'none',
+	'flipLR': False,
+	'verbose': True,
+	'recalculate': False,
+	'save_mask_subset': None,
+	'include_waveforms': False,
+	'waveform_folder': None,
+	'process_subset': False,
+	'file_subset_list': None,
+	'seg_batch': 4,
+	'flow_batch': 2,
+	'compression': 4,
+	'deepflow_compile': True,
+	'flow_backend': 'pytorch',
+	'downsample': 1,
+}
+_INT_CONFIG_KEYS = ('nchunks', 'chunk_index', 'seg_batch', 'flow_batch', 'compression')
+_BOOL_CONFIG_KEYS = ('flipLR', 'verbose', 'recalculate', 'include_waveforms', 'process_subset', 'deepflow_compile')
+_STR_CONFIG_KEYS = ('mode', 'bkgd_comp', 'flow_backend')
+
+def _config_error(message):
+	raise SystemExit(f'ERROR {message}')
+
+def _is_str_list(value):
+	return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+def _is_int(value):
+	return isinstance(value, int) and not isinstance(value, bool)
+
+def _is_number(value):
+	return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+def load_of_config(path):
+	with open(path, 'r') as f:
+		cfg = json.load(f)
+	if not isinstance(cfg, dict):
+		_config_error(f'config must be a JSON object, got {type(cfg).__name__}')
+	allowed = set(_REQUIRED_CONFIG_KEYS) | set(_PROCESS_DEFAULTS)
+	unknown = sorted(set(cfg) - allowed)
+	if unknown:
+		_config_error(f'unknown config keys: {unknown}')
+	missing = [key for key in _REQUIRED_CONFIG_KEYS if key not in cfg]
+	if missing:
+		_config_error(f'missing required config keys: {missing}')
+	merged = dict(_PROCESS_DEFAULTS)
+	merged.update(cfg)
+	if not isinstance(merged['dcm_folder'], str):
+		_config_error('dcm_folder must be a string')
+	if not isinstance(merged['save_folder'], str):
+		_config_error('save_folder must be a string')
+	for key in _INT_CONFIG_KEYS:
+		if not _is_int(merged[key]):
+			_config_error(f'{key} must be an integer')
+	for key in _BOOL_CONFIG_KEYS:
+		if not isinstance(merged[key], bool):
+			_config_error(f'{key} must be a boolean')
+	for key in _STR_CONFIG_KEYS:
+		if not isinstance(merged[key], str):
+			_config_error(f'{key} must be a string')
+	if not _is_number(merged['downsample']):
+		_config_error('downsample must be a number')
+	if merged['save_mask_subset'] is not None and not _is_str_list(merged['save_mask_subset']):
+		_config_error('save_mask_subset must be null or a list of strings')
+	if merged['file_subset_list'] is not None and not _is_str_list(merged['file_subset_list']):
+		_config_error('file_subset_list must be null or a list of strings')
+	if merged['waveform_folder'] is not None and not isinstance(merged['waveform_folder'], str):
+		_config_error('waveform_folder must be null or a string')
+	if merged['nchunks'] < 1:
+		_config_error(f'nchunks must be >= 1, got {merged["nchunks"]}')
+	if merged['chunk_index'] < 0 or merged['chunk_index'] >= merged['nchunks']:
+		_config_error(f'chunk_index {merged["chunk_index"]} is outside 0..{merged["nchunks"] - 1}')
+	if merged['mode'] not in _LABELS:
+		_config_error(f'mode={merged["mode"]} not supported, must be {list(_LABELS)}')
+	if merged['bkgd_comp'] not in ('none', 'avg'):
+		_config_error("bkgd_comp value must be ['avg', 'none']")
+	if merged['flow_backend'] not in ('pytorch', 'opencv'):
+		_config_error("flow_backend value must be ['pytorch', 'opencv']")
+	if merged['downsample'] < 1:
+		_config_error('downsample value must be >= 1')
+	if merged['include_waveforms'] and merged['waveform_folder'] is None:
+		_config_error('if include_waveforms is selected, must define waveform_folder')
+	return merged
+
 if __name__ == '__main__':
+	parser = argparse.ArgumentParser(description='Segment echo DICOMs and save DeepFlow HDF5 files.')
+	parser.add_argument('--config', required=True, help='JSON file of process_folder settings')
+	args = parser.parse_args()
+	cfg = load_of_config(args.config)
 	segmentor, device = load_segmentor()
 	print(f'Segmentor on {device}')
-	dcm_folder = '/Volumes/DataFreezer/OpticalFlow/RVENet/dicoms/'
-	save_folder = '/Volumes/DataFreezer/OpticalFlow/RVENet/hdf5_files_test/'
-	process_folder(
-		dcm_folder, save_folder, segmentor, device=device, nchunks=1, chunk_index=0,
-		mode='A4C', bkgd_comp='none', flipLR=True, verbose=True, recalculate=False,
-		save_mask_subset=None, include_waveforms=False, waveform_folder=None,
-		process_subset=False, flow_backend='pytorch', downsample=1)
+	process_folder(segmentor=segmentor, device=device, **cfg)

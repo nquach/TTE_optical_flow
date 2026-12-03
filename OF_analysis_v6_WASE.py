@@ -1,3 +1,5 @@
+import argparse
+import json
 import cv2
 import numpy as np
 import os
@@ -2091,15 +2093,87 @@ def aggregate_pkl(label_list, save_dir):
 		print(f'Saving csv file as {csv_path} ({df.height} rows, {df.width} columns)')
 		df.write_csv(csv_path)
 
-if __name__ == '__main__':
-	#hdf5_folder_list = ['/Volumes/4TBSeagate/all_data/WASE/hdf5_deepflow/merged/']
-	hdf5_folder_list = ['/Volumes/DockSSD/research/RVENet/optical_flow_analysis/gpu_test']
-	save_dir = '/Volumes/DockSSD/research/RVENet/optical_flow_analysis/gpu_test/analysis'
-	label_list = ['rv', 'lv', 'ra', 'la']
+_REQUIRED_CONFIG_KEYS = ('hdf5_folder_list', 'save_dir', 'label_list')
+_ANALYZE_DEFAULTS = {
+	'nchunks': 1,
+	'chunk_index': 0,
+	'recalculate': False,
+	'subset_list': None,
+	'rr_sys_ratio': 0.333,
+	'vel_sf': 0.5,
+	'deriv_sf': 0.25,
+	'deriv_harmonics': 6,
+	'pad_len': 20,
+	'peak_thres': 0.1,
+	'min_dist': 2,
+	'perc_lo': 1,
+	'perc_hi': 99,
+	'ref_filter_flag': True,
+	'ref_savgol_window': 10,
+	'ref_savgol_poly': 4,
+	'save_plots': True,
+	'save_heatmap': True,
+	'verbose': True,
+}
+_INT_CONFIG_KEYS = ('nchunks', 'chunk_index', 'deriv_harmonics', 'pad_len', 'min_dist',
+										'perc_lo', 'perc_hi', 'ref_savgol_window', 'ref_savgol_poly')
+_FLOAT_CONFIG_KEYS = ('rr_sys_ratio', 'vel_sf', 'deriv_sf', 'peak_thres')
+_BOOL_CONFIG_KEYS = ('recalculate', 'ref_filter_flag', 'save_plots', 'save_heatmap', 'verbose')
 
-	analyze_hdf5_folder(hdf5_folder_list, save_dir, label_list, nchunks=1, chunk_index=0, recalculate=False,
-		subset_list=None, rr_sys_ratio=0.333, vel_sf=0.5, deriv_sf=0.25, deriv_harmonics=6, pad_len=20, peak_thres=0.1, min_dist=2,
-		save_plots=True, save_heatmap=True, verbose=True)
-	
-	#aggregate_pkl(label_list, save_dir)
+def _config_error(message):
+	raise SystemExit(f'ERROR {message}')
+
+def _is_str_list(value):
+	return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+def _is_int(value):
+	return isinstance(value, int) and not isinstance(value, bool)
+
+def _is_number(value):
+	return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+def load_analysis_config(path):
+	with open(path, 'r') as f:
+		cfg = json.load(f)
+	if not isinstance(cfg, dict):
+		_config_error(f'config must be a JSON object, got {type(cfg).__name__}')
+	allowed = set(_REQUIRED_CONFIG_KEYS) | set(_ANALYZE_DEFAULTS)
+	unknown = sorted(set(cfg) - allowed)
+	if unknown:
+		_config_error(f'unknown config keys: {unknown}')
+	missing = [key for key in _REQUIRED_CONFIG_KEYS if key not in cfg]
+	if missing:
+		_config_error(f'missing required config keys: {missing}')
+	merged = dict(_ANALYZE_DEFAULTS)
+	merged.update(cfg)
+	if not _is_str_list(merged['hdf5_folder_list']) or len(merged['hdf5_folder_list']) == 0:
+		_config_error('hdf5_folder_list must be a non-empty list of paths')
+	if not isinstance(merged['save_dir'], str):
+		_config_error('save_dir must be a string')
+	if not _is_str_list(merged['label_list']) or len(merged['label_list']) == 0:
+		_config_error('label_list must be a non-empty list of labels')
+	for key in _INT_CONFIG_KEYS:
+		if not _is_int(merged[key]):
+			_config_error(f'{key} must be an integer')
+	for key in _FLOAT_CONFIG_KEYS:
+		if not _is_number(merged[key]):
+			_config_error(f'{key} must be a number')
+	for key in _BOOL_CONFIG_KEYS:
+		if not isinstance(merged[key], bool):
+			_config_error(f'{key} must be a boolean')
+	if merged['subset_list'] is not None and not _is_str_list(merged['subset_list']):
+		_config_error('subset_list must be null or a list of paths')
+	if merged['nchunks'] < 1:
+		_config_error(f'nchunks must be >= 1, got {merged["nchunks"]}')
+	if merged['chunk_index'] < 0 or merged['chunk_index'] >= merged['nchunks']:
+		_config_error(f'chunk_index {merged["chunk_index"]} is outside 0..{merged["nchunks"] - 1}')
+	return merged
+
+if __name__ == '__main__':
+	parser = argparse.ArgumentParser(description='Analyze optical-flow HDF5 files and aggregate derived metrics.')
+	parser.add_argument('--config', required=True, help='JSON file of analyze_hdf5_folder settings')
+	args = parser.parse_args()
+	cfg = load_analysis_config(args.config)
+	analyze_hdf5_folder(**cfg)
+	aggregate_pkl(cfg['label_list'], cfg['save_dir'])
 
