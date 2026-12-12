@@ -1489,6 +1489,28 @@ def pick_cycle_peaks(filt_sys, filt_dia, cycles, peak_thres=0.1, min_dist=2, sys
 												'R_end': int(d_stop)})
 	return cycle_peaks
 
+#atria fill during ventricular systole, so their normalized area rate peaks are the opposite of the ventricles
+def pick_area_rate_peaks(rate, cycles, atrial, peak_thres=0.1, min_dist=2):
+	if not atrial:
+		return pick_cycle_peaks(rate, rate, cycles, peak_thres=peak_thres, min_dist=min_dist, sys_sign=-1)
+	pos_peaks_i = peakutils.peak.indexes(rate, thres=peak_thres, min_dist=min_dist)
+	neg_curve = -np.asarray(rate)
+	neg_peaks_i = peakutils.peak.indexes(neg_curve, thres=peak_thres, min_dist=min_dist)
+	cycle_peaks = []
+	for cycle in cycles:
+		s_start, s_stop = cycle['sys']
+		d_start, d_stop = cycle['dia']
+		two_thirds = int(np.floor((d_stop - d_start) * 2 / 3))
+		e_start, e_stop = d_start, d_start + two_thirds
+		a_start = e_stop + 1
+		a_stop = d_stop + 1
+		cycle_peaks.append({'R_start': int(s_start),
+												's': _window_peak(rate, pos_peaks_i, s_start, s_stop, np.argmax),
+												'e': _window_peak(neg_curve, neg_peaks_i, e_start, e_stop, np.argmax),
+												'a': _window_peak(neg_curve, neg_peaks_i, a_start, a_stop, np.argmax),
+												'R_end': int(d_stop)})
+	return cycle_peaks
+
 def _window_extreme(arr, lo, hi, use_max):
 	n = len(arr)
 	lo = int(max(0, min(lo, n-1)))
@@ -1563,6 +1585,9 @@ def segment_column_names(label, segment):
 				cols.append(f'{label}_{segment}_{comp}_mean_{key}_{metric}')
 				cols.append(f'{label}_{segment}_{comp}_median_{key}_{metric}')
 		cols.append(f'{label}_{segment}_{comp}_n_cycles')
+	for key in PEAK_KEYS:
+		cols.append(f'{label}_{segment}_rl_ratio_mean_{key}')
+		cols.append(f'{label}_{segment}_rl_ratio_median_{key}')
 	return cols
 
 def loop_column_names(label):
@@ -1573,6 +1598,13 @@ def loop_column_names(label):
 	cols += [f'{label}_global_area_max_mean', f'{label}_global_area_max_max', f'{label}_global_area_max_median',
 					 f'{label}_global_area_min_mean', f'{label}_global_area_min_min', f'{label}_global_area_min_median',
 					 f'{label}_global_area_n_cycles']
+	return cols
+
+def area_rate_column_names(label):
+	cols = []
+	for key in PEAK_KEYS:
+		for stat in ('peak', 'mean', 'median'):
+			cols.append(f'{label}_area_rate_norm_{stat}_{key}')
 	return cols
 
 #analyzes one component of one segment. comp_curves is the p99 array for 'tot' or (p99, p1) for 'rad'/'long'
@@ -1607,8 +1639,16 @@ def analyze_component(ds, comp, comp_curves, cycles, vel_sf=0.5, deriv_sf=0.25, 
 			metrics[f'mean_{key}_{metric}'] = mean
 			metrics[f'median_{key}_{metric}'] = median
 	metrics['n_cycles'] = len(cycle_peaks)
+	# rad/long samples are stored as magnitudes, matching aggregate_cycles(use_abs=True).
+	# tot is the p99 velocity and is already non-negative.
+	cycle_velocity = {}
+	for key in PEAK_KEYS:
+		samples = np.asarray(vel_values[key], dtype=np.float64)
+		if comp != 'tot':
+			samples = np.abs(samples)
+		cycle_velocity[key] = [float(v) for v in samples]
 	plot_data = {'der_sys': der_sys, 'der_dia': der_dia, 'cycle_peaks': cycle_peaks,
-							 'der_indices': der_indices, 'sys_sign': sys_sign}
+							 'der_indices': der_indices, 'sys_sign': sys_sign, 'cycle_velocity': cycle_velocity}
 	return metrics, plot_data
 
 def _shade_cycles(ax, x, cycles, nframes, legend=False):
@@ -1876,6 +1916,121 @@ def background_velocity_stats(ds):
 	ds._bkgd_vel_stats = stats
 	return stats
 
+#RATIOS
+#velocity and area only; acceleration and PWR are not ratioed
+RATIO_DENOM_MIN = 1e-8
+COUPLING_PAIRS = (('rv', 'ra'), ('lv', 'la'))
+
+def safe_ratio(num, den):
+	"""Elementwise num/den. A non-finite input or a tiny denominator becomes NaN."""
+	num = np.asarray(num, dtype=np.float64)
+	den = np.asarray(den, dtype=np.float64)
+	try:
+		num, den = np.broadcast_arrays(num, den)
+	except ValueError:
+		return np.full(np.atleast_1d(np.asarray(num)).shape, np.nan, dtype=np.float64)
+	out = np.full(num.shape, np.nan, dtype=np.float64)
+	ok = np.isfinite(num) & np.isfinite(den) & (np.abs(den) >= RATIO_DENOM_MIN)
+	np.divide(num, den, out=out, where=ok)
+	return out
+
+def paired_ratio(num, den):
+	"""safe_ratio after aligning two sequences to the shorter length."""
+	num = np.asarray(list(num), dtype=np.float64).ravel()
+	den = np.asarray(list(den), dtype=np.float64).ravel()
+	n = min(int(num.size), int(den.size))
+	if n == 0:
+		return np.full(0, np.nan, dtype=np.float64)
+	return safe_ratio(num[:n], den[:n])
+
+def mean_median(vals):
+	"""Mean and median of the finite values. Both are NaN when none are finite."""
+	vals = np.asarray(vals, dtype=np.float64).ravel()
+	vals = vals[np.isfinite(vals)]
+	if vals.size == 0:
+		return np.nan, np.nan
+	return float(np.mean(vals)), float(np.median(vals))
+
+def rl_ratio_columns(label, segment, rad_velocity, long_velocity):
+	"""Per-cycle |rad| / |long| at each component's own s/e/a peak, then mean and median."""
+	cols = {}
+	for key in PEAK_KEYS:
+		ratios = paired_ratio(rad_velocity.get(key, []), long_velocity.get(key, []))
+		mean, median = mean_median(ratios)
+		cols[f'{label}_{segment}_rl_ratio_mean_{key}'] = mean
+		cols[f'{label}_{segment}_rl_ratio_median_{key}'] = median
+	return cols
+
+def normalized_area_rate(area, frame_rate):
+	"""dA/dt divided by the chamber's maximum area. NaN when that maximum is unusable."""
+	area = np.asarray(area, dtype=np.float64)
+	if area.size == 0 or not np.isfinite(area).any():
+		return np.full(area.shape, np.nan, dtype=np.float64)
+	amax = float(np.nanmax(area))
+	if not np.isfinite(amax) or abs(amax) < RATIO_DENOM_MIN:
+		return np.full(area.shape, np.nan, dtype=np.float64)
+	return np.gradient(area, 1.0 / float(frame_rate)) / amax
+
+def plot_area_rate(frame_rate, rate, cycles, cycle_peaks, save_path, title, show_img=False):
+	rate = np.asarray(rate, dtype=np.float64)
+	nframes = int(rate.size)
+	x = np.arange(nframes) * (1000.0 / frame_rate if frame_rate else 1.0)
+	fig, ax = plt.subplots(figsize=(8, 4))
+	_shade_cycles(ax, x, cycles, nframes, legend=True)
+	ax.plot(x, rate, 'k-')
+	ax.axhline(0.0, color='0.5', lw=0.5)
+	colors = {'s': 'r', 'e': 'b', 'a': 'g'}
+	for key in PEAK_KEYS:
+		idx = [int(cp[key]) for cp in cycle_peaks if 0 <= int(cp[key]) < nframes]
+		if len(idx) == 0:
+			continue
+		ax.plot(x[idx], rate[idx], colors[key] + '+', ms=10, label=key)
+	ax.set_ylabel('dA/dt / Amax (1/s)')
+	ax.set_xlabel('Time (ms)')
+	ax.set_title(title)
+	ax.legend(loc='best', fontsize=6)
+	fig.tight_layout()
+	fig.savefig(save_path)
+	if show_img:
+		plt.show()
+	plt.close(fig)
+
+def _details_of(result):
+	if not isinstance(result, dict):
+		return {}
+	details = result.get('_details')
+	return details if isinstance(details, dict) else {}
+
+def coupling_column_names(pair):
+	cols = []
+	for comp in COMPONENTS:
+		for key in PEAK_KEYS:
+			cols += [f'{pair}_{comp}_vel_ratio_mean_{key}', f'{pair}_{comp}_vel_ratio_median_{key}']
+	cols += [f'{pair}_area_max_ratio_mean', f'{pair}_area_max_ratio_median']
+	return cols
+
+def coupling_pair_metrics(num_details, den_details, pair):
+	"""Ventricle-over-atrium s/e/a velocity ratios and the max-area ratio for one pair."""
+	num_details = num_details or {}
+	den_details = den_details or {}
+	result = {col: np.nan for col in coupling_column_names(pair)}
+	num_vel = (num_details.get('cycle_velocity') or {}).get('global') or {}
+	den_vel = (den_details.get('cycle_velocity') or {}).get('global') or {}
+	for comp in COMPONENTS:
+		if comp not in num_vel or comp not in den_vel:
+			continue
+		for key in PEAK_KEYS:
+			mean, median = mean_median(paired_ratio(num_vel[comp].get(key, []), den_vel[comp].get(key, [])))
+			result[f'{pair}_{comp}_vel_ratio_mean_{key}'] = mean
+			result[f'{pair}_{comp}_vel_ratio_median_{key}'] = median
+	num_area = (num_details.get('cycle_area_extremes') or {}).get('max')
+	den_area = (den_details.get('cycle_area_extremes') or {}).get('max')
+	if num_area is not None and den_area is not None:
+		mean, median = mean_median(paired_ratio(num_area, den_area))
+		result[f'{pair}_area_max_ratio_mean'] = mean
+		result[f'{pair}_area_max_ratio_median'] = median
+	return result
+
 #FULL LABEL ANALYSIS
 #raises if the shared computations (reference points, percentile curves) fail so the file is retried on the next run;
 #failures inside a single segment or the loop analysis are recorded as NaN
@@ -1890,7 +2045,7 @@ def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.5, deriv_sf=0.25, deriv_
 	curves = compute_percentile_curves(ds, label, refs, perc_lo=perc_lo, perc_hi=perc_hi, verbose=verbose)
 
 	result = {f'{label}_deriv_sf': deriv_sf}
-	details = {'cycles': cycles}
+	details = {'cycles': cycles, 'frame_rate': float(ds.frame_rate), 'nframes': int(ds.nframes)}
 	try:
 		frame_mean, frame_median, pooled, per_frame = chamber_gcnr(ds, label)
 	except Exception:
@@ -1926,9 +2081,14 @@ def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.5, deriv_sf=0.25, deriv_
 				seg_plot_data[comp] = plot_data
 				for k, v in metrics.items():
 					seg_result[f'{label}_{segment}_{comp}_{k}'] = v
+			if 'rad' in seg_plot_data and 'long' in seg_plot_data:
+				seg_result.update(rl_ratio_columns(label, segment, seg_plot_data['rad']['cycle_velocity'],
+																					 seg_plot_data['long']['cycle_velocity']))
 			result.update(seg_result)
 			if segment == 'global':
 				global_plot_data = seg_plot_data
+			details.setdefault('cycle_velocity', {})[segment] = {
+				comp: seg_plot_data[comp]['cycle_velocity'] for comp in seg_plot_data}
 		except Exception:
 			traceback.print_exc()
 			print(f'ERROR analyzing {label} {segment}, filling with NaN')
@@ -1956,6 +2116,25 @@ def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.5, deriv_sf=0.25, deriv_
 		details['cycle_area_extremes'] = cycle_area_extremes
 		details['area_curve'] = area
 		details['loop_y_curves'] = y_curves
+		try:
+			rate = normalized_area_rate(area, ds.frame_rate)
+			details['area_rate_norm'] = rate
+			rate_peaks = pick_area_rate_peaks(rate, cycles, label in ('ra', 'la'), peak_thres, min_dist)
+			for key in PEAK_KEYS:
+				samples = [float(rate[int(cp[key])]) for cp in rate_peaks]
+				peak, mean, median = aggregate_cycles(samples)
+				result[f'{label}_area_rate_norm_peak_{key}'] = peak
+				result[f'{label}_area_rate_norm_mean_{key}'] = mean
+				result[f'{label}_area_rate_norm_median_{key}'] = median
+			if save_plots:
+				save_path = os.path.join(plot_dir, f'{ds.filename}_{label}_area_rate_norm.png')
+				plot_area_rate(ds.frame_rate, rate, cycles, rate_peaks, save_path,
+											 f'{label.upper()} dA/dt normalized to max area', show_img=show_img)
+		except Exception:
+			traceback.print_exc()
+			print(f'ERROR computing {label} normalized area rate, filling with NaN')
+			for col in area_rate_column_names(label):
+				result.setdefault(col, np.nan)
 		if save_plots:
 			save_path = os.path.join(plot_dir, f'{ds.filename}_global_{label}_flow_area_loops.png')
 			plot_loops(ds, label, area, y_curves, complete_cycles, cycle_areas, save_path,
@@ -1964,6 +2143,8 @@ def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.5, deriv_sf=0.25, deriv_
 		traceback.print_exc()
 		print(f'ERROR computing {label} flow-area loops, filling with NaN')
 		for col in loop_column_names(label):
+			result.setdefault(col, np.nan)
+		for col in area_rate_column_names(label):
 			result.setdefault(col, np.nan)
 	return result, details
 
@@ -1998,6 +2179,8 @@ def analyze_hdf5_folder(hdf5_folder_list, save_dir, label_list, nchunks=1, chunk
 			print(f'Processing file {i+1}/{len(chunk)}: {filepath}')
 		ds = None
 		cycles = None
+		label_results = {}
+		abort_file = False
 		try:
 			for label in label_list:
 				save_subdir = os.path.join(save_dir, label + '_derived')
@@ -2009,6 +2192,9 @@ def analyze_hdf5_folder(hdf5_folder_list, save_dir, label_list, nchunks=1, chunk
 				if os.path.exists(save_path) and not recalculate:
 					if verbose:
 						print(f'{save_path} already exists, skipping!')
+					loaded = _load_result_pkl(save_path)
+					if loaded is not None:
+						label_results[label] = loaded
 					continue
 				try:
 					if ds is None:
@@ -2018,11 +2204,13 @@ def analyze_hdf5_folder(hdf5_folder_list, save_dir, label_list, nchunks=1, chunk
 					if not ds.RTimePresent:
 						print('ERROR no R time metadata present! Skipping')
 						no_rtime_list.append(filepath)
+						abort_file = True
 						break
 					if len(cycles) == 0:
 						print('ERROR no cardiac cycles found! Skipping')
 						if filepath not in error_list:
 							error_list.append(filepath)
+						abort_file = True
 						break
 					if verbose:
 						print(f'Analyzing {label}...')
@@ -2035,6 +2223,7 @@ def analyze_hdf5_folder(hdf5_folder_list, save_dir, label_list, nchunks=1, chunk
 					result['Filename'] = filename
 					result['_details'] = details
 					_atomic_pkl_dump(result, save_path)
+					label_results[label] = result
 					if verbose:
 						print(f'Saved {len(result)-2} values to {save_path}')
 				except Exception:
@@ -2043,6 +2232,13 @@ def analyze_hdf5_folder(hdf5_folder_list, save_dir, label_list, nchunks=1, chunk
 					if filepath not in error_list:
 						error_list.append(filepath)
 				gc.collect()
+			if not abort_file:
+				try:
+					save_file_coupling(save_dir, filename, label_results, label_list,
+														 recalculate=recalculate, verbose=verbose)
+				except Exception:
+					traceback.print_exc()
+					print(f'ERROR computing coupling for {filepath}')
 		except Exception:
 			traceback.print_exc()
 			print(f'An error occurs processing this hdf5 file: {filepath}')
@@ -2062,6 +2258,50 @@ def analyze_hdf5_folder(hdf5_folder_list, save_dir, label_list, nchunks=1, chunk
 	print(f'Files unable to be processed: {error_list}')
 	print(f'Total files skipped for missing R wave times: {len(no_rtime_list)}')
 
+def _load_result_pkl(path):
+	try:
+		with open(path, 'rb') as f:
+			data = pkl.load(f)
+	except Exception:
+		print(f'ERROR could not read {path}')
+		return None
+	return data if isinstance(data, dict) else None
+
+def _rows_from_pkl_dir(pkl_dir):
+	rows = []
+	for filename in sorted(os.listdir(pkl_dir)):
+		if not filename.endswith('.pkl') or filename.startswith('._'):
+			continue
+		data = _load_result_pkl(os.path.join(pkl_dir, filename))
+		if data is None:
+			continue
+		rows.append({k: (float(v) if isinstance(v, (np.floating, np.integer)) else v)
+								 for k, v in data.items() if not str(k).startswith('_')})
+	return rows
+
+def save_file_coupling(save_dir, filename, label_results, label_list, recalculate=False, verbose=True):
+	"""Write one coupling pickle for the pairs present in label_list."""
+	pairs = [(num, den) for num, den in COUPLING_PAIRS if num in label_list and den in label_list]
+	if len(pairs) == 0:
+		return
+	stem = filename[:-5] if filename.lower().endswith('.hdf5') else os.path.splitext(filename)[0]
+	pkl_dir = os.path.join(save_dir, 'coupling_derived', 'pkl_files')
+	safe_makedir(pkl_dir)
+	save_path = os.path.join(pkl_dir, stem + '_coupling.pkl')
+	if os.path.exists(save_path) and not recalculate:
+		if verbose:
+			print(f'{save_path} already exists, skipping!')
+		return
+	result = {'Filename': filename}
+	for num, den in pairs:
+		pair = f'{num}_{den}'
+		num_details = _details_of(label_results.get(num))
+		den_details = _details_of(label_results.get(den))
+		result.update(coupling_pair_metrics(num_details, den_details, pair))
+	_atomic_pkl_dump(result, save_path)
+	if verbose:
+		print(f'Saved coupling metrics to {save_path}')
+
 #keys starting with '_' (per-cycle details) are kept in the pkl files only
 def aggregate_pkl(label_list, save_dir):
 	for label in label_list:
@@ -2072,18 +2312,7 @@ def aggregate_pkl(label_list, save_dir):
 			print(f'No pkl directory for {label}, skipping')
 			continue
 		safe_makedir(csv_dir)
-		data_list = []
-		for filename in sorted(os.listdir(pkl_dir)):
-			if not filename.endswith('.pkl') or filename.startswith('._'):
-				continue
-			try:
-				with open(os.path.join(pkl_dir, filename), 'rb') as f:
-					data = pkl.load(f)
-			except Exception:
-				print(f'ERROR could not read {filename}, skipping')
-				continue
-			row = {k: (float(v) if isinstance(v, (np.floating, np.integer)) else v) for k, v in data.items() if not k.startswith('_')}
-			data_list.append(row)
+		data_list = _rows_from_pkl_dir(pkl_dir)
 		if len(data_list) == 0:
 			print(f'No data for {label}')
 			continue
@@ -2092,6 +2321,23 @@ def aggregate_pkl(label_list, save_dir):
 		csv_path = os.path.join(csv_dir, label + '_derived_data.csv')
 		print(f'Saving csv file as {csv_path} ({df.height} rows, {df.width} columns)')
 		df.write_csv(csv_path)
+
+def aggregate_coupling(save_dir):
+	pkl_dir = os.path.join(save_dir, 'coupling_derived', 'pkl_files')
+	csv_dir = os.path.join(save_dir, 'coupling_derived', 'csv')
+	if not os.path.isdir(pkl_dir):
+		print('No coupling pkl directory, skipping')
+		return
+	safe_makedir(csv_dir)
+	data_list = _rows_from_pkl_dir(pkl_dir)
+	if len(data_list) == 0:
+		print('No coupling data')
+		return
+	df = pl.from_dicts(data_list, infer_schema_length=None)
+	df = df.select(['Filename'] + [c for c in df.columns if c != 'Filename'])
+	csv_path = os.path.join(csv_dir, 'coupling_derived_data.csv')
+	print(f'Saving csv file as {csv_path} ({df.height} rows, {df.width} columns)')
+	df.write_csv(csv_path)
 
 _REQUIRED_CONFIG_KEYS = ('hdf5_folder_list', 'save_dir', 'label_list')
 _ANALYZE_DEFAULTS = {
@@ -2176,4 +2422,5 @@ if __name__ == '__main__':
 	cfg = load_analysis_config(args.config)
 	analyze_hdf5_folder(**cfg)
 	aggregate_pkl(cfg['label_list'], cfg['save_dir'])
+	aggregate_coupling(cfg['save_dir'])
 

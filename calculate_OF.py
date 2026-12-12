@@ -14,6 +14,7 @@ import os
 import sys
 import traceback
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 
 import h5py
 import numpy as np
@@ -62,6 +63,8 @@ _CROSS = np.array([[0, 1, 0],
 _PLANE_CROSS = np.zeros((3, 3, 3), dtype=int)
 _PLANE_CROSS[1] = _CROSS
 _GRAY_CHUNK = 16
+# Each class in flight holds an int32 label array the size of the clip.
+_MASK_WORKERS = 4
 
 
 def _tpu_device():
@@ -159,9 +162,25 @@ def remove_small_objects(mask, min_size=500):
 
 
 def fill_holes(mask):
-	"""binary_fill_holes with the 2D cross. A (N, H, W) mask is filled frame by frame."""
+	"""binary_fill_holes with the 2D cross. A (N, H, W) mask is filled frame by frame.
+
+	Background components that reach the frame edge stay background; every
+	other background component is a hole. One labeling pass gives the same
+	result as the iterative dilation in binary_fill_holes.
+	"""
+	mask = np.asarray(mask, dtype=bool)
 	structure = _PLANE_CROSS if mask.ndim == 3 else _CROSS
-	return ndimage.binary_fill_holes(mask, structure=structure)
+	background, n = ndimage.label(~mask, structure=structure)
+	if n == 0:
+		return mask.copy()
+	touches_edge = np.zeros(n + 1, dtype=bool)
+	touches_edge[background[..., 0, :]] = True
+	touches_edge[background[..., -1, :]] = True
+	touches_edge[background[..., :, 0]] = True
+	touches_edge[background[..., :, -1]] = True
+	# Label 0 is the foreground, which always stays set.
+	touches_edge[0] = False
+	return ~touches_edge[background]
 
 
 def moving_avg_mask(arr, n=4, threshold=0.49):
@@ -187,6 +206,24 @@ def moving_avg_mask(arr, n=4, threshold=0.49):
 	return total >= cutoff
 
 
+def _clean_class(smoothed, min_size=500):
+	"""fill_holes then remove_small_objects, computed on the clip's bounding box.
+
+	The one-pixel background margin keeps every pixel outside the box connected
+	to the frame edge, so the result matches running on the full frame.
+	"""
+	rows = np.flatnonzero(smoothed.any(axis=(0, 2)))
+	cleaned = np.zeros(smoothed.shape, dtype=bool)
+	if rows.size == 0:
+		return cleaned
+	cols = np.flatnonzero(smoothed.any(axis=(0, 1)))
+	r0, r1 = max(rows[0] - 1, 0), min(rows[-1] + 2, smoothed.shape[1])
+	c0, c1 = max(cols[0] - 1, 0), min(cols[-1] + 2, smoothed.shape[2])
+	cleaned[:, r0:r1, c0:c1] = remove_small_objects(
+		fill_holes(smoothed[:, r0:r1, c0:c1]), min_size=min_size)
+	return cleaned
+
+
 def clean_mask(label_arr, mode='A4C', verbose=False):
 	"""label_arr is (N, H, W) integer class ids. Returns (N, H, W) bool masks.
 
@@ -197,11 +234,18 @@ def clean_mask(label_arr, mode='A4C', verbose=False):
 		return None
 	if verbose:
 		print('Cleaning masks...')
+	classes = _LABELS[mode]
+
+	def clean_one(class_id):
+		return _clean_class(moving_avg_mask(label_arr == class_id), min_size=500)
+
+	# scipy.ndimage releases the GIL, so classes run concurrently in threads.
+	workers = max(1, min(_MASK_WORKERS, len(classes), os.cpu_count() or 1))
+	with ThreadPoolExecutor(max_workers=workers) as pool:
+		results = list(pool.map(clean_one, classes.values()))
 	mask_dict = {}
 	aggregate = np.zeros(label_arr.shape, dtype=bool)
-	for name, class_id in _LABELS[mode].items():
-		smoothed = moving_avg_mask(label_arr == class_id)
-		cleaned = remove_small_objects(fill_holes(smoothed), min_size=500)
+	for name, cleaned in zip(classes, results):
 		aggregate |= cleaned
 		mask_dict[name] = cleaned
 		if verbose:
@@ -302,6 +346,26 @@ def make_flow_solver(device, compile=True):
 	return deepflow.DeepFlow(device=str(device), compile=bool(compile))
 
 
+def _evict_flow_cache(solver, height, width):
+	"""Drop DeepFlow's per-shape CUDA graphs and plans for other image sizes.
+
+	DeepFlow keeps one CUDA graph, with its own memory pool, per input shape and
+	never frees it, so a solver shared across clips of different sizes grows
+	without bound. Returns True when a graph was dropped.
+	"""
+	graphs = getattr(solver, '_graphs', None)
+	plans = getattr(solver, '_plans', None)
+	evicted = False
+	if graphs:
+		for key in [k for k in graphs if tuple(k[0][-2:]) != (height, width)]:
+			del graphs[key]
+			evicted = True
+	if plans:
+		for key in [k for k in plans if tuple(k[:2]) != (height, width)]:
+			del plans[key]
+	return evicted
+
+
 def _opencv_deepflow():
 	"""One cv2.optflow DeepFlow object, reused across frames."""
 	try:
@@ -347,6 +411,9 @@ def optical_flow(frames, device, mask_dict=None, bkgd_comp='none', flow_batch=2,
 		return _optical_flow_opencv(gray, flow, mask_dict, bkgd_comp, verbose, solver)
 	if solver is None:
 		solver = make_flow_solver(device)
+	if _evict_flow_cache(solver, height, width):
+		gc.collect()
+		_empty_cache(device)
 	clip = torch.from_numpy(gray).unsqueeze(1).to(device=device)
 	# CUDA graphs and XLA executables are recorded per input shape. Padding the
 	# last batch to the full size reuses that recording; pairs are solved independently.
@@ -808,6 +875,14 @@ def process_folder(dcm_folder, save_folder, segmentor, device=None, nchunks=10, 
 			if verbose:
 				traceback.print_exc()
 			print(f'An error occurred. Skipping {filename}')
+		finally:
+			gc.collect()
+			_empty_cache(device)
+			if verbose and device.type == 'cuda':
+				print(f'GPU memory after {filename}: '
+					  f'allocated {torch.cuda.memory_allocated(device) / 2**20:.0f} MiB, '
+					  f'reserved {torch.cuda.memory_reserved(device) / 2**20:.0f} MiB, '
+					  f'cached flow graphs {len(getattr(flow_solver, "_graphs", {}))}')
 
 
 def load_segmentor(checkpoint_dir=None, device=None):
