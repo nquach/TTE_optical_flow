@@ -497,7 +497,7 @@ def aggregate_cycles(vals):
 	return float(vals[np.argmax(np.abs(vals))]), float(np.mean(vals)), float(np.median(vals))
 
 
-def analyze_component(comp, mean_curve, cycles, vel_sf=0.5, peak_thres=0.1, min_dist=2,
+def analyze_component(comp, mean_curve, cycles, vel_sf=0.25, peak_thres=0.1, min_dist=2,
 					  savgol_window=MEAN_SAVGOL_WINDOW, savgol_poly=MEAN_SAVGOL_POLY,
 					  atrial=False):
 	filt = spectral_smooth(mean_curve, vel_sf)
@@ -570,7 +570,7 @@ def plot_segment_derived(ds, label, segment, plot_data, cycles, save_path):
 	plt.close(fig)
 
 
-def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.5, peak_thres=0.1, min_dist=2,
+def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.25, peak_thres=0.1, min_dist=2,
 				  savgol_window=MEAN_SAVGOL_WINDOW, savgol_poly=MEAN_SAVGOL_POLY,
 				  ref_filter_flag=True, ref_savgol_window=10, ref_savgol_poly=4,
 				  save_plots=True, verbose=False):
@@ -662,7 +662,7 @@ def list_hdf5_files(hdf5_folder):
 
 
 def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr_sys_ratio=0.333,
-						vel_sf=0.5, peak_thres=0.1, min_dist=2,
+						vel_sf=0.25, peak_thres=0.1, min_dist=2,
 						savgol_window=MEAN_SAVGOL_WINDOW, savgol_poly=MEAN_SAVGOL_POLY,
 						ref_filter_flag=True, ref_savgol_window=10, ref_savgol_poly=4,
 						save_plots=True, verbose=True):
@@ -790,7 +790,7 @@ def parse_args(argv=None):
 	parser.add_argument('--labels', nargs='+', default=['rv', 'lv', 'ra', 'la'], help='Chambers to analyze')
 	parser.add_argument('--recalculate', action='store_true')
 	parser.add_argument('--rr-sys-ratio', type=float, default=0.333)
-	parser.add_argument('--vel-sf', type=float, default=0.5)
+	parser.add_argument('--vel-sf', type=float, default=0.25)
 	parser.add_argument('--savgol-window', type=int, default=MEAN_SAVGOL_WINDOW)
 	parser.add_argument('--savgol-poly', type=int, default=MEAN_SAVGOL_POLY)
 	parser.add_argument('--peak-thres', type=float, default=0.1)

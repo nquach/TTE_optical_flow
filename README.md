@@ -66,7 +66,7 @@ Strain rate at each kept tracked point comes from the 2D strain-rate tensor of r
 - radial SR = `e_R · SRR · e_R`
 - total SR = principal strain-rate magnitude, signed by local dilatation or shortening
 
-Each frame is summarized by the mean tracked-point strain rate. Empty frames carry forward the previous mean. The mean curve is spectrally smoothed with `--vel-sf` default `0.5`, then Savitzky-Golay smoothed with `--savgol-window` default `11` and `--savgol-poly` default `4`.
+Each frame is summarized by the mean tracked-point strain rate. Empty frames carry forward the previous mean. The mean curve is spectrally smoothed with `--vel-sf` default `0.25`, then Savitzky-Golay smoothed with `--savgol-window` default `11` and `--savgol-poly` default `4`.
 
 Ventricular systolic shortening is negative for total, radial, and longitudinal strain rate. Peaks `s`, `e`, and `a` are taken from the mean curve after R-wave gating (systole = first 1/3 of RR, diastole split into first 2/3 = `e` and last 1/3 = `a`). Ventricles are also split into base, mid, and apex. Atrial peak picking is inverted relative to the ventricles: `s` is the positive reservoir peak in ventricular systole, and `e`/`a` are the negative conduit and booster peaks.
 
