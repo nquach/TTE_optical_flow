@@ -36,7 +36,7 @@ try:
 	from idt_echo.extract import extract_trajectories
 except ImportError as exc:
 	raise SystemExit(
-		'ERROR idt_echo is required. Install with: pip install -e /Volumes/DockSSD/research/IDT'
+		'ERROR idt_echo is required. It is the local package in this folder.'
 	) from exc
 
 _LUMA = np.array([0.2125, 0.7154, 0.0721], dtype=np.float64)
@@ -530,7 +530,7 @@ def process_video(dcm_path, save_path, skip_dir, segmentor, device, clahe=False,
 
 def process_folder(dcm_folder, output_folder, segmentor, device, clahe=False,
 				   flipLR=False, verbose=True, recalculate=False, seg_batch=4,
-				   compression=4, compile_flow=True):
+				   compression=4, compile_flow=True, nchunks=1, chunk_index=0):
 	hdf5_dir = os.path.join(output_folder, 'hdf5_files')
 	skip_dir = os.path.join(output_folder, 'skipped')
 	os.makedirs(hdf5_dir, exist_ok=True)
@@ -538,8 +538,20 @@ def process_folder(dcm_folder, output_folder, segmentor, device, clahe=False,
 	names = [name for name in os.listdir(dcm_folder) if name.lower().endswith('.dcm')
 			 and not name.startswith('._')]
 	names.sort()
+	if nchunks < 1:
+		print(f'ERROR nchunks must be >= 1, got {nchunks}')
+		return
+	if chunk_index < 0 or chunk_index >= nchunks:
+		print(f'ERROR chunk_index {chunk_index} is outside 0..{nchunks - 1}')
+		return
+	chunks = np.array_split(np.arange(len(names)), nchunks)
+	chunk_indices = chunks[chunk_index]
+	if len(chunk_indices) == 0:
+		print(f'Chunk {chunk_index} of {nchunks} is empty')
+		return
+	names = [names[int(index)] for index in chunk_indices]
 	if verbose:
-		print(f'Found {len(names)} DICOM files in {dcm_folder}')
+		print(f'Found {len(names)} DICOM files in chunk {chunk_index + 1}/{nchunks} from {dcm_folder}')
 	for i, filename in enumerate(names):
 		dcm_path = os.path.join(dcm_folder, filename)
 		save_path = os.path.join(hdf5_dir, os.path.splitext(filename)[0] + '.hdf5')
@@ -576,6 +588,8 @@ def parse_args(argv=None):
 	parser.add_argument('--seg-batch', type=int, default=4, help='Segmentation batch size')
 	parser.add_argument('--compression', type=int, default=4, help='gzip level; 0 disables compression')
 	parser.add_argument('--no-compile-flow', action='store_true', help='Disable DeepFlow torch.compile')
+	parser.add_argument('--nchunks', type=int, default=1, help='Split the DICOM list into this many chunks')
+	parser.add_argument('--chunk-index', type=int, default=0, help='Chunk to process, from 0 to nchunks-1')
 	parser.add_argument('--quiet', action='store_true', help='Reduce progress printing')
 	return parser.parse_args(argv)
 
@@ -596,4 +610,6 @@ if __name__ == '__main__':
 		seg_batch=args.seg_batch,
 		compression=args.compression,
 		compile_flow=not args.no_compile_flow,
+		nchunks=args.nchunks,
+		chunk_index=args.chunk_index,
 	)

@@ -2208,7 +2208,16 @@ def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, nchunks=1, chunk_inde
 												perc_lo=1, perc_hi=99, ref_filter_flag=True, ref_savgol_window=10, ref_savgol_poly=4,
 												save_plots=True, save_heatmap=True, verbose=True):
 	file_list = list(subset_list) if subset_list is not None else list_hdf5_files(hdf5_folder)
+	if nchunks < 1:
+		print(f'ERROR nchunks must be >= 1, got {nchunks}')
+		return
+	if chunk_index < 0 or chunk_index >= nchunks:
+		print(f'ERROR chunk_index {chunk_index} is outside 0..{nchunks - 1}')
+		return
 	chunk = [str(p) for p in np.array_split(np.asarray(file_list, dtype=object), nchunks)[chunk_index]]
+	if len(chunk) == 0:
+		print(f'Chunk {chunk_index} of {nchunks} is empty')
+		return
 
 	error_list = []
 	no_rtime_list = []
@@ -2291,8 +2300,14 @@ def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, nchunks=1, chunk_inde
 
 	error_dir = os.path.join(save_dir, 'errors')
 	safe_makedir(error_dir)
-	_atomic_pkl_dump(error_list, os.path.join(error_dir, 'error_filelist_velocity.pkl'))
-	_atomic_pkl_dump(no_rtime_list, os.path.join(error_dir, 'no_rtime_velocity.pkl'))
+	if nchunks > 1:
+		error_name = f'error_filelist_velocity_chunk{chunk_index}.pkl'
+		rtime_name = f'no_rtime_velocity_chunk{chunk_index}.pkl'
+	else:
+		error_name = 'error_filelist_velocity.pkl'
+		rtime_name = 'no_rtime_velocity.pkl'
+	_atomic_pkl_dump(error_list, os.path.join(error_dir, error_name))
+	_atomic_pkl_dump(no_rtime_list, os.path.join(error_dir, rtime_name))
 	print(f'Total files unable to be processed: {len(error_list)}')
 	print(f'Files unable to be processed: {error_list}')
 	print(f'Total files skipped for missing R wave times: {len(no_rtime_list)}')
@@ -2400,30 +2415,41 @@ def parse_args(argv=None):
 	parser.add_argument('--no-plots', action='store_true')
 	parser.add_argument('--no-heatmap', action='store_true')
 	parser.add_argument('--quiet', action='store_true')
+	parser.add_argument('--nchunks', type=int, default=1, help='Split the HDF5 list into this many chunks')
+	parser.add_argument('--chunk-index', type=int, default=0, help='Chunk to process, from 0 to nchunks-1')
+	parser.add_argument('--aggregate-only', action='store_true',
+						help='Rebuild velocity and coupling CSVs from existing pickles')
 	return parser.parse_args(argv)
 
 
 if __name__ == '__main__':
 	args = parse_args()
-	hdf5_folder = args.hdf5_folder or os.path.join(args.output_folder, 'hdf5_files')
-	analyze_hdf5_folder(
-		hdf5_folder,
-		args.output_folder,
-		args.labels,
-		recalculate=args.recalculate,
-		rr_sys_ratio=args.rr_sys_ratio,
-		vel_sf=args.vel_sf,
-		deriv_sf=args.deriv_sf,
-		deriv_harmonics=args.deriv_harmonics,
-		pad_len=args.pad_len,
-		peak_thres=args.peak_thres,
-		min_dist=args.min_dist,
-		perc_lo=args.perc_lo,
-		perc_hi=args.perc_hi,
-		save_plots=not args.no_plots,
-		save_heatmap=not args.no_heatmap,
-		verbose=not args.quiet,
-	)
-	aggregate_pkl(args.labels, args.output_folder)
-	aggregate_coupling(args.output_folder)
+	if args.aggregate_only:
+		aggregate_pkl(args.labels, args.output_folder)
+		aggregate_coupling(args.output_folder)
+	else:
+		hdf5_folder = args.hdf5_folder or os.path.join(args.output_folder, 'hdf5_files')
+		analyze_hdf5_folder(
+			hdf5_folder,
+			args.output_folder,
+			args.labels,
+			nchunks=args.nchunks,
+			chunk_index=args.chunk_index,
+			recalculate=args.recalculate,
+			rr_sys_ratio=args.rr_sys_ratio,
+			vel_sf=args.vel_sf,
+			deriv_sf=args.deriv_sf,
+			deriv_harmonics=args.deriv_harmonics,
+			pad_len=args.pad_len,
+			peak_thres=args.peak_thres,
+			min_dist=args.min_dist,
+			perc_lo=args.perc_lo,
+			perc_hi=args.perc_hi,
+			save_plots=not args.no_plots,
+			save_heatmap=not args.no_heatmap,
+			verbose=not args.quiet,
+		)
+		if args.nchunks == 1:
+			aggregate_pkl(args.labels, args.output_folder)
+			aggregate_coupling(args.output_folder)
 

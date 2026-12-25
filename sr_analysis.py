@@ -661,12 +661,29 @@ def list_hdf5_files(hdf5_folder):
 	return names
 
 
+def _select_chunk(file_list, nchunks, chunk_index):
+	if nchunks < 1:
+		print(f'ERROR nchunks must be >= 1, got {nchunks}')
+		return None
+	if chunk_index < 0 or chunk_index >= nchunks:
+		print(f'ERROR chunk_index {chunk_index} is outside 0..{nchunks - 1}')
+		return None
+	chunks = np.array_split(np.arange(len(file_list)), nchunks)
+	chunk_indices = chunks[chunk_index]
+	if len(chunk_indices) == 0:
+		print(f'Chunk {chunk_index} of {nchunks} is empty')
+		return None
+	return [file_list[int(index)] for index in chunk_indices]
+
+
 def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr_sys_ratio=0.333,
 						vel_sf=0.25, peak_thres=0.1, min_dist=2,
 						savgol_window=MEAN_SAVGOL_WINDOW, savgol_poly=MEAN_SAVGOL_POLY,
 						ref_filter_flag=True, ref_savgol_window=10, ref_savgol_poly=4,
-						save_plots=True, verbose=True):
-	file_list = list_hdf5_files(hdf5_folder)
+						save_plots=True, verbose=True, nchunks=1, chunk_index=0):
+	file_list = _select_chunk(list_hdf5_files(hdf5_folder), nchunks, chunk_index)
+	if file_list is None:
+		return
 	error_list = []
 	no_rtime_list = []
 	for i, filepath in enumerate(file_list):
@@ -731,8 +748,14 @@ def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr
 
 	error_dir = os.path.join(save_dir, 'errors')
 	safe_makedir(error_dir)
-	_atomic_pkl_dump(error_list, os.path.join(error_dir, 'error_filelist.pkl'))
-	_atomic_pkl_dump(no_rtime_list, os.path.join(error_dir, 'no_rtime.pkl'))
+	if nchunks > 1:
+		error_name = f'error_filelist_chunk{chunk_index}.pkl'
+		rtime_name = f'no_rtime_chunk{chunk_index}.pkl'
+	else:
+		error_name = 'error_filelist.pkl'
+		rtime_name = 'no_rtime.pkl'
+	_atomic_pkl_dump(error_list, os.path.join(error_dir, error_name))
+	_atomic_pkl_dump(no_rtime_list, os.path.join(error_dir, rtime_name))
 	print(f'Total files unable to be processed: {len(error_list)}')
 	print(f'Total files skipped for missing R wave times: {len(no_rtime_list)}')
 
@@ -797,24 +820,34 @@ def parse_args(argv=None):
 	parser.add_argument('--min-dist', type=int, default=2)
 	parser.add_argument('--no-plots', action='store_true')
 	parser.add_argument('--quiet', action='store_true')
+	parser.add_argument('--nchunks', type=int, default=1, help='Split the HDF5 list into this many chunks')
+	parser.add_argument('--chunk-index', type=int, default=0, help='Chunk to process, from 0 to nchunks-1')
+	parser.add_argument('--aggregate-only', action='store_true',
+						help='Rebuild master_strain_rate.csv from existing pickles')
 	return parser.parse_args(argv)
 
 
 if __name__ == '__main__':
 	args = parse_args()
-	hdf5_folder = args.hdf5_folder or os.path.join(args.output_folder, 'hdf5_files')
-	analyze_hdf5_folder(
-		hdf5_folder,
-		args.output_folder,
-		args.labels,
-		recalculate=args.recalculate,
-		rr_sys_ratio=args.rr_sys_ratio,
-		vel_sf=args.vel_sf,
-		peak_thres=args.peak_thres,
-		min_dist=args.min_dist,
-		savgol_window=args.savgol_window,
-		savgol_poly=args.savgol_poly,
-		save_plots=not args.no_plots,
-		verbose=not args.quiet,
-	)
-	aggregate_master_csv(args.labels, args.output_folder)
+	if args.aggregate_only:
+		aggregate_master_csv(args.labels, args.output_folder)
+	else:
+		hdf5_folder = args.hdf5_folder or os.path.join(args.output_folder, 'hdf5_files')
+		analyze_hdf5_folder(
+			hdf5_folder,
+			args.output_folder,
+			args.labels,
+			recalculate=args.recalculate,
+			rr_sys_ratio=args.rr_sys_ratio,
+			vel_sf=args.vel_sf,
+			peak_thres=args.peak_thres,
+			min_dist=args.min_dist,
+			savgol_window=args.savgol_window,
+			savgol_poly=args.savgol_poly,
+			save_plots=not args.no_plots,
+			verbose=not args.quiet,
+			nchunks=args.nchunks,
+			chunk_index=args.chunk_index,
+		)
+		if args.nchunks == 1:
+			aggregate_master_csv(args.labels, args.output_folder)

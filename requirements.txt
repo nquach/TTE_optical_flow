@@ -1,11 +1,12 @@
 # Python >= 3.10
 # Install DeepFlow first:
 #   pip install deepflow-pytorch @ git+https://github.com/nquach/deepflow_pytorch
-# Then install the local IDT package:
-#   pip install -e /Volumes/DockSSD/research/IDT
 deepflow-pytorch @ git+https://github.com/nquach/deepflow_pytorch
+einops
 h5py
+imageio
 matplotlib
+neurokit2
 numpy
 opencv-python
 peakutils
@@ -18,5 +19,6 @@ scikit-image
 scipy
 shapely
 torch
+torchvision
 tqdm
 tsmoothie

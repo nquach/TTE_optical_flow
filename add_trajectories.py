@@ -11,17 +11,22 @@ import argparse
 import gc
 import os
 import shutil
+import sys
 import traceback
 
 import h5py
 import numpy as np
+
+_ROOT = os.path.dirname(os.path.abspath(__file__))
+if _ROOT not in sys.path:
+	sys.path.insert(0, _ROOT)
 
 try:
 	from idt_echo.config import IDTConfig
 	from idt_echo.extract import extract_trajectories
 except ImportError as exc:
 	raise SystemExit(
-		'ERROR idt_echo is required. Install with: pip install -e /Volumes/DockSSD/research/IDT'
+		'ERROR idt_echo is required. It is the local package in this folder.'
 	) from exc
 
 _DEFAULT_HDF5_FOLDER = '/Volumes/DockSSD/research/RVENet/hdf5_files/merged'
@@ -118,14 +123,25 @@ def process_file(filepath, device, compression=4, compile_flow=True, verbose=Tru
 
 
 def process_folder(hdf5_folder, log_dir, recalculate=False, compression=4,
-				   compile_flow=True, verbose=True, device='auto'):
+				   compile_flow=True, verbose=True, device='auto', nchunks=1, chunk_index=0):
 	os.makedirs(log_dir, exist_ok=True)
 	file_list = list_hdf5_files(hdf5_folder)
+	if nchunks < 1:
+		print(f'ERROR nchunks must be >= 1, got {nchunks}')
+		return 0, 0, 0
+	if chunk_index < 0 or chunk_index >= nchunks:
+		print(f'ERROR chunk_index {chunk_index} is outside 0..{nchunks - 1}')
+		return 0, 0, 0
+	chunk_indices = np.array_split(np.arange(len(file_list)), nchunks)[chunk_index]
+	if len(chunk_indices) == 0:
+		print(f'Chunk {chunk_index} of {nchunks} is empty')
+		return 0, 0, 0
+	file_list = [file_list[int(index)] for index in chunk_indices]
 	n_done = 0
 	n_skip = 0
 	n_fail = 0
 	if verbose:
-		print(f'Found {len(file_list)} HDF5 files in {hdf5_folder}')
+		print(f'Found {len(file_list)} HDF5 files in chunk {chunk_index + 1}/{nchunks} from {hdf5_folder}')
 	for i, filepath in enumerate(file_list):
 		filename = os.path.basename(filepath)
 		if verbose:
@@ -152,7 +168,8 @@ def process_folder(hdf5_folder, log_dir, recalculate=False, compression=4,
 	summary = (
 		f'done={n_done} skipped={n_skip} failed={n_fail} total={len(file_list)}'
 	)
-	append_log(log_dir, 'summary.txt', summary)
+	summary_name = 'summary.txt' if nchunks == 1 else f'summary_chunk{chunk_index}.txt'
+	append_log(log_dir, summary_name, summary)
 	print(summary)
 	return n_done, n_skip, n_fail
 
@@ -170,6 +187,8 @@ def parse_args(argv=None):
 	parser.add_argument('--compression', type=int, default=4, help='gzip level; 0 disables compression')
 	parser.add_argument('--no-compile-flow', action='store_true', help='Disable DeepFlow torch.compile')
 	parser.add_argument('--device', default='auto', help='Torch device for IDT extraction')
+	parser.add_argument('--nchunks', type=int, default=1, help='Split the HDF5 list into this many chunks')
+	parser.add_argument('--chunk-index', type=int, default=0, help='Chunk to process, from 0 to nchunks-1')
 	parser.add_argument('--quiet', action='store_true', help='Reduce progress printing')
 	return parser.parse_args(argv)
 
@@ -185,4 +204,6 @@ if __name__ == '__main__':
 		compile_flow=not args.no_compile_flow,
 		verbose=not args.quiet,
 		device=args.device,
+		nchunks=args.nchunks,
+		chunk_index=args.chunk_index,
 	)
