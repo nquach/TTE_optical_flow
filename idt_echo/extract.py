@@ -26,8 +26,14 @@ def extract_trajectories(
     compile_flow: bool = False,
     progress: bool = False,
     flow_batch: int = 4,
+    flow: np.ndarray | torch.Tensor | None = None,
 ) -> TrajectorySet:
-    """Extract dense trajectories from a DICOM cine or grayscale frames."""
+    """Extract dense trajectories from a DICOM cine or grayscale frames.
+
+    When ``flow`` is provided, it must be pixel displacements with shape
+    ``(N-1, H, W, 2)`` or ``(N-1, 2, H, W)``. DeepFlow is skipped and those
+    fields are tracked one frame at a time.
+    """
 
     config = config or IDTConfig()
     torch_device = resolve_device(device)
@@ -36,16 +42,15 @@ def extract_trajectories(
     end = cine.n_frames - 1 if config.end_frame is None else min(int(config.end_frame), cine.n_frames - 1)
     if end <= start:
         raise ValueError("Need at least two frames to extract trajectories")
-    batch = int(flow_batch)
-    if batch < 1:
-        raise ValueError(f"flow_batch must be >= 1, got {flow_batch}")
 
     frames = cine.frames[start : end + 1]
-
-    estimator = FlowEstimator(torch_device, compile=compile_flow)
-    tracker = DenseTracker(config, torch_device)
-
     n_pairs = frames.shape[0] - 1
+    saved_flow = None if flow is None else _as_saved_flow(flow, n_pairs, frames.shape[1], frames.shape[2])
+    batch = int(flow_batch)
+    if saved_flow is None and batch < 1:
+        raise ValueError(f"flow_batch must be >= 1, got {flow_batch}")
+
+    tracker = DenseTracker(config, torch_device)
     flow_raw_list: list[np.ndarray] = []
 
     clip = torch.as_tensor(np.ascontiguousarray(frames), device=torch_device)
@@ -53,40 +58,50 @@ def extract_trajectories(
         clip = clip.unsqueeze(1)
     tracker.start(clip[0, 0].to(dtype=torch.float32))
 
-    # CUDA graphs and TorchTPU executables are recorded per input shape. Padding the
-    # last batch to the full size reuses that recording; pairs are solved independently.
-    pad_last = torch_device.type in ("cuda", "tpu")
-    pair_start = 0
     progress_bar = tqdm(total=n_pairs, disable=not progress)
     try:
-        while pair_start < n_pairs:
-            this = min(batch, n_pairs - pair_start)
-            left = clip[pair_start : pair_start + this]
-            right = clip[pair_start + 1 : pair_start + 1 + this]
-            if pad_last and this < batch:
-                extra = batch - this
-                left = torch.cat([left, left[-1:].expand(extra, -1, -1, -1)])
-                right = torch.cat([right, right[-1:].expand(extra, -1, -1, -1)])
-            try:
-                flow_fields = estimator.calc_batch(left, right)[:this]
-            except Exception as exc:
-                if _is_oom(exc) and this > 1:
-                    batch = max(1, this // 2)
-                    _empty_cache(torch_device)
-                    if progress:
-                        print(f"DeepFlow batch reduced to {batch} after running out of memory", flush=True)
-                    continue
-                raise
-
-            for offset in range(this):
-                pair_index = pair_start + offset
+        if saved_flow is not None:
+            for pair_index in range(n_pairs):
                 curr_t = clip[pair_index + 1, 0].to(dtype=torch.float32)
-                raw_flow_t = flow_fields[offset]
+                raw_flow_t = _flow_field_tensor(saved_flow[pair_index], torch_device)
                 tracker.step(curr_t, raw_flow_t, frame_index=pair_index + 1)
                 if config.keep_flow:
                     flow_raw_list.append(flow_to_numpy(raw_flow_t).astype(np.float32))
                 progress_bar.update(1)
-            pair_start += this
+        else:
+            estimator = FlowEstimator(torch_device, compile=compile_flow)
+            # CUDA graphs and TorchTPU executables are recorded per input shape. Padding the
+            # last batch to the full size reuses that recording; pairs are solved independently.
+            pad_last = torch_device.type in ("cuda", "tpu")
+            pair_start = 0
+            while pair_start < n_pairs:
+                this = min(batch, n_pairs - pair_start)
+                left = clip[pair_start : pair_start + this]
+                right = clip[pair_start + 1 : pair_start + 1 + this]
+                if pad_last and this < batch:
+                    extra = batch - this
+                    left = torch.cat([left, left[-1:].expand(extra, -1, -1, -1)])
+                    right = torch.cat([right, right[-1:].expand(extra, -1, -1, -1)])
+                try:
+                    flow_fields = estimator.calc_batch(left, right)[:this]
+                except Exception as exc:
+                    if _is_oom(exc) and this > 1:
+                        batch = max(1, this // 2)
+                        _empty_cache(torch_device)
+                        if progress:
+                            print(f"DeepFlow batch reduced to {batch} after running out of memory", flush=True)
+                        continue
+                    raise
+
+                for offset in range(this):
+                    pair_index = pair_start + offset
+                    curr_t = clip[pair_index + 1, 0].to(dtype=torch.float32)
+                    raw_flow_t = flow_fields[offset]
+                    tracker.step(curr_t, raw_flow_t, frame_index=pair_index + 1)
+                    if config.keep_flow:
+                        flow_raw_list.append(flow_to_numpy(raw_flow_t).astype(np.float32))
+                    progress_bar.update(1)
+                pair_start += this
     finally:
         progress_bar.close()
 
@@ -110,6 +125,45 @@ def extract_trajectories(
         attrs,
         flow_raw=flow_raw,
     )
+
+
+def _as_saved_flow(
+    flow: np.ndarray | torch.Tensor,
+    n_pairs: int,
+    height: int,
+    width: int,
+) -> np.ndarray:
+    if isinstance(flow, torch.Tensor):
+        array = flow.detach().cpu().numpy()
+    else:
+        array = np.asarray(flow)
+    array = np.ascontiguousarray(array, dtype=np.float32)
+    if array.ndim != 4:
+        raise ValueError(
+            f"flow must have shape (T, H, W, 2) or (T, 2, H, W), got {array.shape}"
+        )
+    if array.shape[0] != n_pairs:
+        raise ValueError(f"flow must contain {n_pairs} fields, got {array.shape[0]}")
+    if array.shape[-1] == 2:
+        if array.shape[1] != height or array.shape[2] != width:
+            raise ValueError(
+                f"flow spatial shape {array.shape[1:3]} does not match frames {(height, width)}"
+            )
+        return array
+    if array.shape[1] == 2:
+        if array.shape[2] != height or array.shape[3] != width:
+            raise ValueError(
+                f"flow spatial shape {array.shape[2:]} does not match frames {(height, width)}"
+            )
+        return np.transpose(array, (0, 2, 3, 1))
+    raise ValueError(
+        f"flow must have shape (T, H, W, 2) or (T, 2, H, W), got {array.shape}"
+    )
+
+
+def _flow_field_tensor(field: np.ndarray, device: torch.device) -> torch.Tensor:
+    chw = np.ascontiguousarray(np.transpose(field, (2, 0, 1)))
+    return torch.as_tensor(chw, device=device, dtype=torch.float32)
 
 
 def _as_cine(source: str | Path | np.ndarray | EchoCine) -> EchoCine:
