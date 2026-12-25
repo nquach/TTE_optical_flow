@@ -59,9 +59,9 @@ _PLANE_CROSS = np.zeros((3, 3, 3), dtype=int)
 _PLANE_CROSS[1] = _CROSS
 _GRAY_CHUNK = 16
 _MASK_WORKERS = 4
-_DEFAULT_CHECKPOINT = (
-	'/Volumes/DockSSD/research/TTE_optical_flow/'
-	'2D-SAM_vitT_encoderdecoder_vanilla_noprompt_WASE150multiclass'
+_DEFAULT_CHECKPOINT = os.path.join(
+	_ROOT,
+	'2D-SAM_vitT_encoderdecoder_vanilla_noprompt_WASE150multiclass',
 )
 
 
@@ -418,7 +418,7 @@ def load_segmentor(checkpoint_dir=None, device=None):
 
 def process_video(dcm_path, save_path, skip_dir, segmentor, device, clahe=False,
 				  flipLR=False, verbose=True, seg_batch=4, compression=4,
-				  compile_flow=True):
+				  compile_flow=True, flow_batch=4):
 	if verbose:
 		print('Opening file ' + dcm_path)
 	try:
@@ -502,6 +502,7 @@ def process_video(dcm_path, save_path, skip_dir, segmentor, device, clahe=False,
 		config=config,
 		compile_flow=compile_flow,
 		progress=verbose,
+		flow_batch=flow_batch,
 	)
 	if tracks.flow_raw is None:
 		print('ERROR raw flow was not returned by IDT')
@@ -530,7 +531,8 @@ def process_video(dcm_path, save_path, skip_dir, segmentor, device, clahe=False,
 
 def process_folder(dcm_folder, output_folder, segmentor, device, clahe=False,
 				   flipLR=False, verbose=True, recalculate=False, seg_batch=4,
-				   compression=4, compile_flow=True, nchunks=1, chunk_index=0):
+				   compression=4, compile_flow=True, nchunks=1, chunk_index=0,
+				   flow_batch=4):
 	hdf5_dir = os.path.join(output_folder, 'hdf5_files')
 	skip_dir = os.path.join(output_folder, 'skipped')
 	os.makedirs(hdf5_dir, exist_ok=True)
@@ -565,7 +567,8 @@ def process_folder(dcm_folder, output_folder, segmentor, device, clahe=False,
 			process_video(
 				dcm_path, save_path, skip_dir, segmentor, device,
 				clahe=clahe, flipLR=flipLR, verbose=verbose, seg_batch=seg_batch,
-				compression=compression, compile_flow=compile_flow)
+				compression=compression, compile_flow=compile_flow,
+				flow_batch=flow_batch)
 		except Exception:
 			traceback.print_exc()
 			print(f'An error occurred. Skipping {filename}')
@@ -586,6 +589,7 @@ def parse_args(argv=None):
 	parser.add_argument('--checkpoint', default=_DEFAULT_CHECKPOINT,
 						help='Directory with args.json and checkpoint_best.pth')
 	parser.add_argument('--seg-batch', type=int, default=4, help='Segmentation batch size')
+	parser.add_argument('--flow-batch', type=int, default=4, help='DeepFlow pair batch size')
 	parser.add_argument('--compression', type=int, default=4, help='gzip level; 0 disables compression')
 	parser.add_argument('--no-compile-flow', action='store_true', help='Disable DeepFlow torch.compile')
 	parser.add_argument('--nchunks', type=int, default=1, help='Split the DICOM list into this many chunks')
@@ -612,4 +616,5 @@ if __name__ == '__main__':
 		compile_flow=not args.no_compile_flow,
 		nchunks=args.nchunks,
 		chunk_index=args.chunk_index,
+		flow_batch=args.flow_batch,
 	)

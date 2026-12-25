@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +24,7 @@ def extract_trajectories(
     config: IDTConfig | None = None,
     compile_flow: bool = False,
     progress: bool = False,
+    flow_batch: int = 4,
 ) -> TrajectorySet:
     """Extract dense trajectories from a DICOM cine or grayscale frames."""
 
@@ -33,6 +35,9 @@ def extract_trajectories(
     end = cine.n_frames - 1 if config.end_frame is None else min(int(config.end_frame), cine.n_frames - 1)
     if end <= start:
         raise ValueError("Need at least two frames to extract trajectories")
+    batch = int(flow_batch)
+    if batch < 1:
+        raise ValueError(f"flow_batch must be >= 1, got {flow_batch}")
 
     frames = cine.frames[start : end + 1]
 
@@ -42,22 +47,44 @@ def extract_trajectories(
     n_pairs = frames.shape[0] - 1
     flow_raw_list: list[np.ndarray] = []
 
-    prev = frames[0]
-    prev_t = torch.as_tensor(prev, device=torch_device, dtype=torch.float32)
-    tracker.start(prev_t)
+    clip = torch.as_tensor(np.ascontiguousarray(frames), device=torch_device)
+    if clip.ndim == 3:
+        clip = clip.unsqueeze(1)
+    tracker.start(clip[0, 0].to(dtype=torch.float32))
 
-    for pair_index in range(n_pairs):
-        curr = frames[pair_index + 1]
-        if progress:
-            print(f"frame {start + pair_index + 1}/{start + n_pairs}", flush=True)
+    # CUDA graphs and TorchTPU executables are recorded per input shape. Padding the
+    # last batch to the full size reuses that recording; pairs are solved independently.
+    pad_last = torch_device.type in ("cuda", "tpu")
+    pair_start = 0
+    while pair_start < n_pairs:
+        this = min(batch, n_pairs - pair_start)
+        left = clip[pair_start : pair_start + this]
+        right = clip[pair_start + 1 : pair_start + 1 + this]
+        if pad_last and this < batch:
+            extra = batch - this
+            left = torch.cat([left, left[-1:].expand(extra, -1, -1, -1)])
+            right = torch.cat([right, right[-1:].expand(extra, -1, -1, -1)])
+        try:
+            flow_fields = estimator.calc_batch(left, right)[:this]
+        except Exception as exc:
+            if _is_oom(exc) and this > 1:
+                batch = max(1, this // 2)
+                _empty_cache(torch_device)
+                if progress:
+                    print(f"DeepFlow batch reduced to {batch} after running out of memory", flush=True)
+                continue
+            raise
 
-        raw_flow_t = estimator.calc(prev, curr)
-        curr_t = torch.as_tensor(curr, device=torch_device, dtype=torch.float32)
-        tracker.step(curr_t, raw_flow_t, frame_index=pair_index + 1)
-
-        if config.keep_flow:
-            flow_raw_list.append(flow_to_numpy(raw_flow_t).astype(np.float32))
-        prev = curr
+        for offset in range(this):
+            pair_index = pair_start + offset
+            if progress:
+                print(f"frame {start + pair_index + 1}/{start + n_pairs}", flush=True)
+            curr_t = clip[pair_index + 1, 0].to(dtype=torch.float32)
+            raw_flow_t = flow_fields[offset]
+            tracker.step(curr_t, raw_flow_t, frame_index=pair_index + 1)
+            if config.keep_flow:
+                flow_raw_list.append(flow_to_numpy(raw_flow_t).astype(np.float32))
+        pair_start += this
 
     attrs = {
         "source_path": cine.path,
@@ -100,3 +127,17 @@ def _as_cine(source: str | Path | np.ndarray | EchoCine) -> EchoCine:
         photometric="MONOCHROME2",
         heart_rate=None,
     )
+
+
+def _empty_cache(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    elif device.type == "mps" and hasattr(torch, "mps"):
+        torch.mps.empty_cache()
+    elif device.type == "tpu":
+        gc.collect()
+
+
+def _is_oom(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return "out of memory" in message or "resource exhausted" in message

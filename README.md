@@ -27,10 +27,10 @@ Dense trajectory extraction uses the local [`idt_echo`](idt_echo/) package in th
 
 `calculate_sr.py` selects CUDA, then MPS, then CPU.
 
-The WASE150 TinyViT SAM weights default to:
+The WASE150 TinyViT SAM weights default to the checkpoint directory in this folder:
 
 ```text
-/Volumes/DockSSD/research/TTE_optical_flow/2D-SAM_vitT_encoderdecoder_vanilla_noprompt_WASE150multiclass/checkpoint_best.pth
+2D-SAM_vitT_encoderdecoder_vanilla_noprompt_WASE150multiclass/checkpoint_best.pth
 ```
 
 Override that directory with `--checkpoint`.
@@ -51,7 +51,9 @@ Each `.dcm` file must contain pixel spacing, frame rate, and `RWaveTimeVector`. 
 
 `--nchunks` (default 1) splits the sorted DICOM list into that many chunks, and `--chunk-index` (default 0) selects which chunk this run processes. A normal run with the defaults processes every file.
 
-Other flags: `--checkpoint`, `--seg-batch` (default 4), `--compression` (gzip level, default 4; 0 disables compression), `--no-compile-flow`, `--quiet`.
+Dense trajectory extraction solves raw DeepFlow pairs in batches of `--flow-batch` (default 4), then walks those fields through the tracker one frame at a time. `flow_raw` is still written for every pair.
+
+Other flags: `--checkpoint`, `--seg-batch` (default 4), `--flow-batch` (default 4), `--compression` (gzip level, default 4; 0 disables compression), `--no-compile-flow`, `--quiet`.
 
 Outputs land in `OUT/hdf5_files/{stem}.hdf5`:
 
@@ -145,4 +147,4 @@ OUT/
 python add_trajectories.py --hdf5-folder /Volumes/DockSSD/research/RVENet/hdf5_files/merged
 ```
 
-This reads saved `echo` frames, computes dense trajectories, and writes `traj/*` back into each HDF5 file. Existing `echo`, `flow`, masks, and `RWaveTime` are preserved. Files that already contain `traj` are skipped unless `--recalculate` is set. Logs go to a sibling `traj_update/` folder, or to `--log-dir`. `--device` defaults to `auto`. `--nchunks` (default 1) and `--chunk-index` (default 0) select one slice of the sorted HDF5 list. When `nchunks` is greater than 1, the chunk summary is written to `summary_chunk{index}.txt`.
+This reads saved `echo` frames, computes dense trajectories, and writes `traj/*` back into each HDF5 file. Existing `echo`, `flow`, masks, and `RWaveTime` are preserved. Files that already contain `traj` are skipped unless `--recalculate` is set. Logs go to a sibling `traj_update/` folder, or to `--log-dir`. `--device` defaults to `auto`. `--flow-batch` (default 4) solves DeepFlow pairs in batches; tracking still advances one frame at a time. `--nchunks` (default 1) and `--chunk-index` (default 0) select one slice of the sorted HDF5 list. When `nchunks` is greater than 1, the chunk summary is written to `summary_chunk{index}.txt`.

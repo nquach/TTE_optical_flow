@@ -99,7 +99,7 @@ def write_traj(filepath, tracks, compression):
 		raise
 
 
-def process_file(filepath, device, compression=4, compile_flow=True, verbose=True):
+def process_file(filepath, device, compression=4, compile_flow=True, verbose=True, flow_batch=4):
 	with h5py.File(filepath, 'r') as handle:
 		if 'echo' not in handle:
 			raise KeyError('missing echo')
@@ -115,6 +115,7 @@ def process_file(filepath, device, compression=4, compile_flow=True, verbose=Tru
 		config=IDTConfig(keep_flow=False),
 		compile_flow=compile_flow,
 		progress=verbose,
+		flow_batch=flow_batch,
 	)
 	write_traj(filepath, tracks, compression)
 	if verbose:
@@ -123,7 +124,8 @@ def process_file(filepath, device, compression=4, compile_flow=True, verbose=Tru
 
 
 def process_folder(hdf5_folder, log_dir, recalculate=False, compression=4,
-				   compile_flow=True, verbose=True, device='auto', nchunks=1, chunk_index=0):
+				   compile_flow=True, verbose=True, device='auto', nchunks=1, chunk_index=0,
+				   flow_batch=4):
 	os.makedirs(log_dir, exist_ok=True)
 	file_list = list_hdf5_files(hdf5_folder)
 	if nchunks < 1:
@@ -155,7 +157,7 @@ def process_folder(hdf5_folder, log_dir, recalculate=False, compression=4,
 		try:
 			n_tracks = process_file(
 				filepath, device=device, compression=compression,
-				compile_flow=compile_flow, verbose=verbose)
+				compile_flow=compile_flow, verbose=verbose, flow_batch=flow_batch)
 			n_done += 1
 			append_log(log_dir, 'completed.txt', f'{filename}\t{n_tracks}')
 		except Exception as exc:
@@ -186,6 +188,7 @@ def parse_args(argv=None):
 	parser.add_argument('--recalculate', action='store_true', help='Overwrite existing traj groups')
 	parser.add_argument('--compression', type=int, default=4, help='gzip level; 0 disables compression')
 	parser.add_argument('--no-compile-flow', action='store_true', help='Disable DeepFlow torch.compile')
+	parser.add_argument('--flow-batch', type=int, default=4, help='DeepFlow pair batch size')
 	parser.add_argument('--device', default='auto', help='Torch device for IDT extraction')
 	parser.add_argument('--nchunks', type=int, default=1, help='Split the HDF5 list into this many chunks')
 	parser.add_argument('--chunk-index', type=int, default=0, help='Chunk to process, from 0 to nchunks-1')
@@ -206,4 +209,5 @@ if __name__ == '__main__':
 		device=args.device,
 		nchunks=args.nchunks,
 		chunk_index=args.chunk_index,
+		flow_batch=args.flow_batch,
 	)

@@ -25,6 +25,7 @@ def main(argv: list[str] | None = None) -> None:
     extract.add_argument("--stride", type=int, default=5)
     extract.add_argument("--keep-flow", action="store_true")
     extract.add_argument("--compile-flow", action="store_true")
+    extract.add_argument("--flow-batch", type=int, default=4)
 
     viz = sub.add_parser("viz", help="Write trajectory and flow GIFs")
     viz.add_argument("tracks")
@@ -48,6 +49,7 @@ def main(argv: list[str] | None = None) -> None:
             config=config,
             compile_flow=args.compile_flow,
             progress=True,
+            flow_batch=args.flow_batch,
         )
         save_trajectories(tracks, args.output, save_flow=args.keep_flow)
         print(f"wrote {args.output} with {tracks.n_tracks} tracks on {tracks.attrs.get('device')}")
