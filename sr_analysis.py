@@ -32,10 +32,8 @@ VENTRICLE_SEGMENTS = ['global', 'base', 'mid', 'apex']
 ATRIUM_SEGMENTS = ['global']
 FLAG_KEPT = 0
 MIN_DISTANCE_CM = 1e-4
-MEAN_SAVGOL_WINDOW = 11
-MEAN_SAVGOL_POLY = 4
 MEAN_EMA_SPAN = 5
-RESERVOIR_BUFFER_MS = 100.0
+EMA_CYCLE_DIVISOR = 17
 CONTRACTILE_PLATEAU_MS = 50.0
 
 
@@ -421,35 +419,16 @@ def compute_mean_curves(samples):
 	return curves
 
 
-def spectral_smooth(arr, smooth_fraction, pad_len=20):
-	arr = np.asarray(arr, dtype=np.float64)
-	n = arr.size
-	if n == 0:
-		return arr
-	pad = int(min(max(pad_len, 0), n))
-	padded = np.pad(arr, (pad, pad), mode='edge')
-	spec = np.fft.rfft(padded)
-	keep = max(1, int(np.ceil(float(smooth_fraction) * spec.size)))
-	spec[keep:] = 0
-	smoothed = np.fft.irfft(spec, n=padded.size)
-	return np.real(smoothed[pad:pad + n])
-
-
-def savgol_smooth_curve(curve, window=MEAN_SAVGOL_WINDOW, poly=MEAN_SAVGOL_POLY):
-	"""Savitzky-Golay smooth a 1D curve, shrinking the window for short clips."""
-	curve = np.asarray(curve, dtype=np.float64)
-	n = int(curve.size)
-	if n == 0:
-		return curve
-	poly = int(poly)
-	window = int(window)
-	if window % 2 == 0:
-		window -= 1
-	max_odd = n if n % 2 == 1 else n - 1
-	window = min(window, max_odd)
-	if window <= poly:
-		return curve
-	return savgol_filter(curve, window_length=window, polyorder=poly)
+def resolve_ema_span(ds, ema_span=MEAN_EMA_SPAN):
+	"""Set EMA span to 1/17 of the mean R-R interval in frames."""
+	if not ds.units_converted_flag or not ds.RTimePresent:
+		return int(ema_span)
+	r_times = np.atleast_1d(np.asarray(ds.RWaveTimes, dtype=np.float64))
+	if r_times.size < 2:
+		return int(ema_span)
+	mean_rr_ms = float(np.mean(np.diff(r_times)))
+	rr_frames = float(ds.frame_rate) * mean_rr_ms / 1000.0
+	return max(1, int(round(rr_frames / float(EMA_CYCLE_DIVISOR))))
 
 
 def ema_smooth_curve(curve, span=MEAN_EMA_SPAN):
@@ -546,33 +525,45 @@ def peak_systolic_strain_index(strain_cycle, atrial=False):
 	return int(np.nanargmin(arr))
 
 
-def atrial_a_start(cycle):
-	"""Start of the late-diastole booster window used for strain-rate peak a."""
-	d_start, d_stop = cycle['dia']
-	two_thirds = int(np.floor((int(d_stop) - int(d_start)) * 2 / 3))
-	return int(d_start) + two_thirds + 1
+def diastole_half_index(cycle):
+	"""Last frame of the first half of diastole."""
+	d_start, d_stop = int(cycle['dia'][0]), int(cycle['dia'][1])
+	return d_start + (d_stop - d_start) // 2
 
 
-def reservoir_search_stop(cycle, frame_rate, nframes):
-	"""Systole end plus a 100 ms buffer, clamped to the cycle and clip."""
-	sys_stop = int(cycle['sys'][1])
-	cycle_end = int(cycle['dia'][1])
-	extra = int(np.round(RESERVOIR_BUFFER_MS * float(frame_rate) / 1000.0))
-	return int(min(max(sys_stop + extra, sys_stop), cycle_end, int(nframes) - 1))
+def cycle_min_index(strain_cycle):
+	"""Index of the most negative strain in one integrated cycle."""
+	arr = np.asarray(strain_cycle, dtype=np.float64)
+	if arr.size == 0 or not np.any(np.isfinite(arr)):
+		return None
+	return int(np.nanargmin(arr))
 
 
 def contractile_plateau_strain(strain_curve, cycle, frame_rate):
-	"""Median strain on the late-diastole plateau ending at a_start."""
-	start = int(cycle['sys'][0])
-	stop = int(cycle['dia'][1])
-	a_start = int(np.clip(atrial_a_start(cycle), start, stop))
+	"""Median strain of the flattest 50 ms window in the second half of diastole."""
+	half = diastole_half_index(cycle)
+	lo = half + 1
+	hi = int(cycle['dia'][1])
 	nwin = max(1, int(np.round(CONTRACTILE_PLATEAU_MS * float(frame_rate) / 1000.0)))
-	lo = max(start, a_start - nwin + 1)
-	vals = np.asarray(strain_curve[lo:a_start + 1], dtype=np.float64)
-	finite = vals[np.isfinite(vals)]
-	if finite.size == 0:
-		return np.nan, a_start
-	return float(np.median(finite)), a_start
+	if hi < lo:
+		return np.nan, None
+	nwin = min(nwin, hi - lo + 1)
+	best_std = None
+	best_lo = lo
+	best_med = np.nan
+	for start in range(lo, hi - nwin + 2):
+		vals = np.asarray(strain_curve[start:start + nwin], dtype=np.float64)
+		finite = vals[np.isfinite(vals)]
+		if finite.size == 0:
+			continue
+		std = float(np.std(finite))
+		if best_std is None or std < best_std:
+			best_std = std
+			best_lo = start
+			best_med = float(np.median(finite))
+	if best_std is None:
+		return np.nan, None
+	return best_med, int(best_lo + nwin // 2)
 
 
 def cycle_strain_curves(sr_curve, cycles, frame_rate, atrial=False):
@@ -588,6 +579,7 @@ def cycle_strain_curves(sr_curve, cycles, frame_rate, atrial=False):
 	contractile_idx = []
 	contractile_vals = []
 	conduit_vals = []
+	min_idx = []
 	for cycle in cycles:
 		start = int(cycle['sys'][0])
 		stop = int(cycle['dia'][1])
@@ -599,25 +591,36 @@ def cycle_strain_curves(sr_curve, cycles, frame_rate, atrial=False):
 			contractile_idx.append(None)
 			contractile_vals.append(np.nan)
 			conduit_vals.append(np.nan)
+			min_idx.append(None)
 			continue
 		seg = integrate_cycle_strain(sr_curve, start, stop, dt)
 		strain_curve[start:stop + 1] = seg
 		if atrial:
-			res_stop = reservoir_search_stop(cycle, frame_rate, nframes)
+			local_min = cycle_min_index(seg)
+			if local_min is None:
+				min_idx.append(None)
+				cycle_min = np.nan
+			else:
+				min_idx.append(start + local_min)
+				cycle_min = float(strain_curve[start + local_min])
+			res_stop = min(diastole_half_index(cycle), stop)
 			res_seg = strain_curve[start:res_stop + 1]
 			local = peak_systolic_strain_index(res_seg, atrial=True)
-			if local is None:
+			if local is None or not np.isfinite(cycle_min):
 				reservoir_idx.append(None)
 				reservoir_vals.append(np.nan)
 			else:
 				idx = start + local
 				reservoir_idx.append(idx)
-				reservoir_vals.append(float(strain_curve[idx]))
+				reservoir_vals.append(float(strain_curve[idx] - cycle_min))
 			plat, plat_idx = contractile_plateau_strain(strain_curve, cycle, frame_rate)
 			contractile_idx.append(plat_idx)
-			contractile_vals.append(plat)
-			if np.isfinite(reservoir_vals[-1]) and np.isfinite(plat):
-				conduit_vals.append(float(reservoir_vals[-1] - plat))
+			if np.isfinite(plat) and np.isfinite(cycle_min):
+				contractile_vals.append(float(plat - cycle_min))
+			else:
+				contractile_vals.append(np.nan)
+			if np.isfinite(reservoir_vals[-1]) and np.isfinite(contractile_vals[-1]):
+				conduit_vals.append(float(reservoir_vals[-1] - contractile_vals[-1]))
 			else:
 				conduit_vals.append(np.nan)
 			peak_idx.append(reservoir_idx[-1])
@@ -636,6 +639,7 @@ def cycle_strain_curves(sr_curve, cycles, frame_rate, atrial=False):
 		contractile_idx.append(None)
 		contractile_vals.append(np.nan)
 		conduit_vals.append(np.nan)
+		min_idx.append(None)
 	return {
 		'strain_curve': strain_curve,
 		'peak_idx': peak_idx,
@@ -645,15 +649,13 @@ def cycle_strain_curves(sr_curve, cycles, frame_rate, atrial=False):
 		'contractile_idx': contractile_idx,
 		'contractile_vals': contractile_vals,
 		'conduit_vals': conduit_vals,
+		'min_idx': min_idx,
 	}
 
 
-def analyze_component(comp, mean_curve, cycles, vel_sf=0.25, peak_thres=0.1, min_dist=2,
-					  savgol_window=MEAN_SAVGOL_WINDOW, savgol_poly=MEAN_SAVGOL_POLY,
+def analyze_component(comp, mean_curve, cycles, peak_thres=0.1, min_dist=2,
 					  ema_span=MEAN_EMA_SPAN, atrial=False, frame_rate=1.0):
-	filt = savgol_smooth_curve(mean_curve, window=savgol_window, poly=savgol_poly)
-	filt = spectral_smooth(filt, vel_sf)
-	filt = ema_smooth_curve(filt, span=ema_span)
+	filt = ema_smooth_curve(mean_curve, span=ema_span)
 	if atrial:
 		sys_sign = 1
 		dia_sign = -1
@@ -704,6 +706,7 @@ def analyze_component(comp, mean_curve, cycles, vel_sf=0.25, peak_thres=0.1, min
 		'cycle_peak_systolic_strain': [float(v) for v in strain_info['peak_vals']],
 		'reservoir_idx': strain_info['reservoir_idx'],
 		'contractile_idx': strain_info['contractile_idx'],
+		'min_idx': strain_info['min_idx'],
 		'cycle_reservoir_strain': [float(v) for v in strain_info['reservoir_vals']],
 		'cycle_contractile_strain': [float(v) for v in strain_info['contractile_vals']],
 		'cycle_conduit_strain': [float(v) for v in strain_info['conduit_vals']],
@@ -722,6 +725,37 @@ def _shade_cycles(ax, x, cycles, nframes, legend=False):
 				   label='Diastole' if (legend and i == 0) else None)
 
 
+def _annotate_atrial_strain(ax, x, pdata, cycles):
+	"""Mark atrial reservoir and contractile distances with dashed lines and arrows."""
+	strain = np.asarray(pdata['strain_curve'], dtype=np.float64)
+	min_idx = pdata.get('min_idx', [])
+	res_idx = pdata.get('reservoir_idx', [])
+	plat_idx = pdata.get('contractile_idx', [])
+	n = min(len(cycles), len(min_idx), len(res_idx), len(plat_idx))
+	for i in range(n):
+		if min_idx[i] is None or res_idx[i] is None or plat_idx[i] is None:
+			continue
+		start = int(cycles[i]['sys'][0])
+		stop = int(cycles[i]['dia'][1])
+		i_min = int(min_idx[i])
+		i_res = int(res_idx[i])
+		i_plat = int(plat_idx[i])
+		y_min = float(strain[i_min])
+		y_res = float(strain[i_res])
+		y_plat = float(strain[i_plat])
+		if not (np.isfinite(y_min) and np.isfinite(y_res) and np.isfinite(y_plat)):
+			continue
+		ax.hlines(y_min, x[start], x[stop], linestyles='dashed', colors='0.35', lw=0.8)
+		ax.hlines(y_res, x[start], x[stop], linestyles='dashed', colors='r', lw=0.8)
+		ax.hlines(y_plat, x[start], x[stop], linestyles='dashed', colors='b', lw=0.8)
+		ax.annotate(
+			'', xy=(x[i_res], y_res), xytext=(x[i_res], y_min),
+			arrowprops=dict(arrowstyle='<->', color='r', lw=1.0))
+		ax.annotate(
+			'', xy=(x[i_plat], y_plat), xytext=(x[i_plat], y_min),
+			arrowprops=dict(arrowstyle='<->', color='b', lw=1.0))
+
+
 def plot_segment_derived(ds, label, segment, plot_data, cycles, save_path):
 	comps = [comp for comp in COMPONENTS if comp in plot_data]
 	fig, axes = plt.subplots(
@@ -731,7 +765,7 @@ def plot_segment_derived(ds, label, segment, plot_data, cycles, save_path):
 		pdata = plot_data[comp]
 		ax_sr = axes[0][j]
 		_shade_cycles(ax_sr, x, cycles, ds.nframes, legend=(j == 0))
-		ax_sr.plot(x, pdata['mean_curve'], 'k-', label='mean')
+		ax_sr.plot(x, pdata['mean_curve'], 'k-', label='strain rate')
 		cps = pdata['cycle_peaks']
 		s_idx = [cp['s'] for cp in cps]
 		ax_sr.plot(x[s_idx], pdata['mean_curve'][s_idx], 'r+', ms=10, label='s')
@@ -741,7 +775,7 @@ def plot_segment_derived(ds, label, segment, plot_data, cycles, save_path):
 		ax_sr.axhline(0, color='0.5', lw=0.5)
 		ax_sr.set_ylabel('strain rate (1/s)')
 		ax_sr.set_title(
-			f'{segment.capitalize()} {label.upper()} {COMPONENT_TITLES[comp]} mean strain rate')
+			f'{segment.capitalize()} {label.upper()} {COMPONENT_TITLES[comp]} strain rate')
 		if j == 0:
 			ax_sr.legend(loc='upper right', fontsize=6)
 
@@ -749,6 +783,7 @@ def plot_segment_derived(ds, label, segment, plot_data, cycles, save_path):
 		_shade_cycles(ax_st, x, cycles, ds.nframes, legend=(j == 0))
 		ax_st.plot(x, pdata['strain_curve'], 'k-', label='strain')
 		if pdata.get('atrial'):
+			_annotate_atrial_strain(ax_st, x, pdata, cycles)
 			res_idx = [int(i) for i in pdata['reservoir_idx'] if i is not None]
 			if res_idx:
 				ax_st.plot(x[res_idx], pdata['strain_curve'][res_idx], 'r+', ms=10, label='reservoir')
@@ -761,7 +796,7 @@ def plot_segment_derived(ds, label, segment, plot_data, cycles, save_path):
 				ax_st.plot(x[idx], pdata['strain_curve'][idx], 'r+', ms=10, label='peak systolic')
 		ax_st.axhline(0, color='0.5', lw=0.5)
 		ax_st.set_ylabel('strain')
-		ax_st.set_title(f'{segment.capitalize()} {label.upper()} {comp} strain')
+		ax_st.set_title(f'{segment.capitalize()} {label.upper()} {COMPONENT_TITLES[comp]} strain')
 		ax_st.set_xlabel('Time (ms)')
 		if j == 0:
 			ax_st.legend(loc='upper right', fontsize=6)
@@ -770,11 +805,13 @@ def plot_segment_derived(ds, label, segment, plot_data, cycles, save_path):
 	plt.close(fig)
 
 
-def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.25, peak_thres=0.1, min_dist=2,
-				  savgol_window=MEAN_SAVGOL_WINDOW, savgol_poly=MEAN_SAVGOL_POLY,
+def analyze_label(ds, label, cycles, plot_dir, peak_thres=0.1, min_dist=2,
 				  ema_span=MEAN_EMA_SPAN,
 				  ref_filter_flag=True, ref_savgol_window=10, ref_savgol_poly=4,
 				  save_plots=True, verbose=False):
+	ema_span = resolve_ema_span(ds, ema_span=ema_span)
+	if verbose:
+		print(f'EMA span: {ema_span}')
 	refs = compute_reference_points(ds, label, ref_filter_flag=ref_filter_flag,
 									ref_savgol_window=ref_savgol_window,
 									ref_savgol_poly=ref_savgol_poly, verbose=verbose)
@@ -806,8 +843,7 @@ def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.25, peak_thres=0.1, min_
 			for comp in COMPONENTS:
 				metrics, plot_data = analyze_component(
 					comp, seg_curves[comp], cycles,
-					vel_sf=vel_sf, peak_thres=peak_thres, min_dist=min_dist,
-					savgol_window=savgol_window, savgol_poly=savgol_poly,
+					peak_thres=peak_thres, min_dist=min_dist,
 					ema_span=ema_span, atrial=(label in ('ra', 'la')),
 					frame_rate=ds.frame_rate)
 				seg_plot_data[comp] = plot_data
@@ -897,8 +933,7 @@ def _select_chunk(file_list, nchunks, chunk_index):
 
 
 def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr_sys_ratio=0.333,
-						vel_sf=0.25, peak_thres=0.1, min_dist=2,
-						savgol_window=MEAN_SAVGOL_WINDOW, savgol_poly=MEAN_SAVGOL_POLY,
+						peak_thres=0.1, min_dist=2,
 						ema_span=MEAN_EMA_SPAN,
 						ref_filter_flag=True, ref_savgol_window=10, ref_savgol_poly=4,
 						save_plots=True, verbose=True, nchunks=1, chunk_index=0):
@@ -940,9 +975,8 @@ def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr
 					if verbose:
 						print(f'Analyzing {label} mean curve...')
 					result, details = analyze_label(
-						ds, label, cycles, plot_dir, vel_sf=vel_sf, peak_thres=peak_thres,
-						min_dist=min_dist, savgol_window=savgol_window, savgol_poly=savgol_poly,
-						ema_span=ema_span,
+						ds, label, cycles, plot_dir, peak_thres=peak_thres,
+						min_dist=min_dist, ema_span=ema_span,
 						ref_filter_flag=ref_filter_flag, ref_savgol_window=ref_savgol_window,
 						ref_savgol_poly=ref_savgol_poly, save_plots=save_plots,
 						verbose=verbose)
@@ -1045,10 +1079,8 @@ def parse_args(argv=None):
 	parser.add_argument('--labels', nargs='+', default=['rv', 'lv', 'ra', 'la'], help='Chambers to analyze')
 	parser.add_argument('--recalculate', action='store_true')
 	parser.add_argument('--rr-sys-ratio', type=float, default=0.333)
-	parser.add_argument('--vel-sf', type=float, default=0.25)
-	parser.add_argument('--savgol-window', type=int, default=MEAN_SAVGOL_WINDOW)
-	parser.add_argument('--savgol-poly', type=int, default=MEAN_SAVGOL_POLY)
-	parser.add_argument('--ema-span', type=int, default=MEAN_EMA_SPAN)
+	parser.add_argument('--ema-span', type=int, default=MEAN_EMA_SPAN,
+						help='Fallback EMA span when adaptive span cannot be computed')
 	parser.add_argument('--peak-thres', type=float, default=0.1)
 	parser.add_argument('--min-dist', type=int, default=2)
 	parser.add_argument('--no-plots', action='store_true')
@@ -1072,11 +1104,8 @@ if __name__ == '__main__':
 			args.labels,
 			recalculate=args.recalculate,
 			rr_sys_ratio=args.rr_sys_ratio,
-			vel_sf=args.vel_sf,
 			peak_thres=args.peak_thres,
 			min_dist=args.min_dist,
-			savgol_window=args.savgol_window,
-			savgol_poly=args.savgol_poly,
 			ema_span=args.ema_span,
 			save_plots=not args.no_plots,
 			verbose=not args.quiet,
