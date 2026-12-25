@@ -26,6 +26,7 @@ from tqdm import tqdm
 STRAIN_RATE_METHOD = 'spatial_gradient'
 CURVE_SUMMARY = 'mean'
 COMPONENTS = ['tot', 'rad', 'long']
+COMPONENT_TITLES = {'tot': 'total', 'rad': 'radial', 'long': 'longitudinal'}
 PEAK_KEYS = ['s', 'e', 'a']
 VENTRICLE_SEGMENTS = ['global', 'base', 'mid', 'apex']
 ATRIUM_SEGMENTS = ['global']
@@ -33,6 +34,9 @@ FLAG_KEPT = 0
 MIN_DISTANCE_CM = 1e-4
 MEAN_SAVGOL_WINDOW = 11
 MEAN_SAVGOL_POLY = 4
+MEAN_EMA_SPAN = 5
+RESERVOIR_BUFFER_MS = 100.0
+CONTRACTILE_PLATEAU_MS = 50.0
 
 
 def safe_makedir(path):
@@ -448,6 +452,26 @@ def savgol_smooth_curve(curve, window=MEAN_SAVGOL_WINDOW, poly=MEAN_SAVGOL_POLY)
 	return savgol_filter(curve, window_length=window, polyorder=poly)
 
 
+def ema_smooth_curve(curve, span=MEAN_EMA_SPAN):
+	"""Bidirectional EMA smooth a 1D curve. Alpha is 2 / (span + 1)."""
+	curve = np.asarray(curve, dtype=np.float64)
+	n = int(curve.size)
+	if n == 0:
+		return curve
+	span = max(1, int(span))
+	alpha = 2.0 / (span + 1.0)
+	forward = np.empty(n, dtype=np.float64)
+	forward[0] = curve[0]
+	one_minus = 1.0 - alpha
+	for i in range(1, n):
+		forward[i] = alpha * curve[i] + one_minus * forward[i - 1]
+	backward = np.empty(n, dtype=np.float64)
+	backward[-1] = forward[-1]
+	for i in range(n - 2, -1, -1):
+		backward[i] = alpha * forward[i] + one_minus * backward[i + 1]
+	return backward
+
+
 def _window_peak(curve, peaks_i, start, stop, fallback):
 	n = len(curve)
 	candidate_i = [int(k) for k in peaks_i if start <= k <= stop]
@@ -497,11 +521,139 @@ def aggregate_cycles(vals):
 	return float(vals[np.argmax(np.abs(vals))]), float(np.mean(vals)), float(np.median(vals))
 
 
+def integrate_cycle_strain(sr_curve, start, stop, dt):
+	"""Trapezoidal integral of strain rate over one cycle, reset to 0 at start."""
+	start = int(start)
+	stop = int(stop)
+	n = stop - start + 1
+	strain = np.full(max(n, 0), np.nan, dtype=np.float64)
+	if n <= 0:
+		return strain
+	seg = np.asarray(sr_curve[start:stop + 1], dtype=np.float64)
+	strain[0] = 0.0
+	if n > 1:
+		strain[1:] = np.cumsum(0.5 * (seg[1:] + seg[:-1]) * float(dt))
+	return strain
+
+
+def peak_systolic_strain_index(strain_cycle, atrial=False):
+	"""Ventricles take the cycle minimum; atria take the cycle maximum."""
+	arr = np.asarray(strain_cycle, dtype=np.float64)
+	if arr.size == 0 or not np.any(np.isfinite(arr)):
+		return None
+	if atrial:
+		return int(np.nanargmax(arr))
+	return int(np.nanargmin(arr))
+
+
+def atrial_a_start(cycle):
+	"""Start of the late-diastole booster window used for strain-rate peak a."""
+	d_start, d_stop = cycle['dia']
+	two_thirds = int(np.floor((int(d_stop) - int(d_start)) * 2 / 3))
+	return int(d_start) + two_thirds + 1
+
+
+def reservoir_search_stop(cycle, frame_rate, nframes):
+	"""Systole end plus a 100 ms buffer, clamped to the cycle and clip."""
+	sys_stop = int(cycle['sys'][1])
+	cycle_end = int(cycle['dia'][1])
+	extra = int(np.round(RESERVOIR_BUFFER_MS * float(frame_rate) / 1000.0))
+	return int(min(max(sys_stop + extra, sys_stop), cycle_end, int(nframes) - 1))
+
+
+def contractile_plateau_strain(strain_curve, cycle, frame_rate):
+	"""Median strain on the late-diastole plateau ending at a_start."""
+	start = int(cycle['sys'][0])
+	stop = int(cycle['dia'][1])
+	a_start = int(np.clip(atrial_a_start(cycle), start, stop))
+	nwin = max(1, int(np.round(CONTRACTILE_PLATEAU_MS * float(frame_rate) / 1000.0)))
+	lo = max(start, a_start - nwin + 1)
+	vals = np.asarray(strain_curve[lo:a_start + 1], dtype=np.float64)
+	finite = vals[np.isfinite(vals)]
+	if finite.size == 0:
+		return np.nan, a_start
+	return float(np.median(finite)), a_start
+
+
+def cycle_strain_curves(sr_curve, cycles, frame_rate, atrial=False):
+	"""Integrate each R-R cycle and pick ventricular or atrial strain metrics."""
+	sr_curve = np.asarray(sr_curve, dtype=np.float64)
+	nframes = int(sr_curve.size)
+	dt = 1.0 / float(frame_rate)
+	strain_curve = np.full(nframes, np.nan, dtype=np.float64)
+	peak_idx = []
+	peak_vals = []
+	reservoir_idx = []
+	reservoir_vals = []
+	contractile_idx = []
+	contractile_vals = []
+	conduit_vals = []
+	for cycle in cycles:
+		start = int(cycle['sys'][0])
+		stop = int(cycle['dia'][1])
+		if start < 0 or stop >= nframes or stop < start:
+			peak_idx.append(None)
+			peak_vals.append(np.nan)
+			reservoir_idx.append(None)
+			reservoir_vals.append(np.nan)
+			contractile_idx.append(None)
+			contractile_vals.append(np.nan)
+			conduit_vals.append(np.nan)
+			continue
+		seg = integrate_cycle_strain(sr_curve, start, stop, dt)
+		strain_curve[start:stop + 1] = seg
+		if atrial:
+			res_stop = reservoir_search_stop(cycle, frame_rate, nframes)
+			res_seg = strain_curve[start:res_stop + 1]
+			local = peak_systolic_strain_index(res_seg, atrial=True)
+			if local is None:
+				reservoir_idx.append(None)
+				reservoir_vals.append(np.nan)
+			else:
+				idx = start + local
+				reservoir_idx.append(idx)
+				reservoir_vals.append(float(strain_curve[idx]))
+			plat, plat_idx = contractile_plateau_strain(strain_curve, cycle, frame_rate)
+			contractile_idx.append(plat_idx)
+			contractile_vals.append(plat)
+			if np.isfinite(reservoir_vals[-1]) and np.isfinite(plat):
+				conduit_vals.append(float(reservoir_vals[-1] - plat))
+			else:
+				conduit_vals.append(np.nan)
+			peak_idx.append(reservoir_idx[-1])
+			peak_vals.append(reservoir_vals[-1])
+			continue
+		local = peak_systolic_strain_index(seg, atrial=False)
+		if local is None:
+			peak_idx.append(None)
+			peak_vals.append(np.nan)
+		else:
+			idx = start + local
+			peak_idx.append(idx)
+			peak_vals.append(float(strain_curve[idx]))
+		reservoir_idx.append(None)
+		reservoir_vals.append(np.nan)
+		contractile_idx.append(None)
+		contractile_vals.append(np.nan)
+		conduit_vals.append(np.nan)
+	return {
+		'strain_curve': strain_curve,
+		'peak_idx': peak_idx,
+		'peak_vals': peak_vals,
+		'reservoir_idx': reservoir_idx,
+		'reservoir_vals': reservoir_vals,
+		'contractile_idx': contractile_idx,
+		'contractile_vals': contractile_vals,
+		'conduit_vals': conduit_vals,
+	}
+
+
 def analyze_component(comp, mean_curve, cycles, vel_sf=0.25, peak_thres=0.1, min_dist=2,
 					  savgol_window=MEAN_SAVGOL_WINDOW, savgol_poly=MEAN_SAVGOL_POLY,
-					  atrial=False):
-	filt = spectral_smooth(mean_curve, vel_sf)
-	filt = savgol_smooth_curve(filt, window=savgol_window, poly=savgol_poly)
+					  ema_span=MEAN_EMA_SPAN, atrial=False, frame_rate=1.0):
+	filt = savgol_smooth_curve(mean_curve, window=savgol_window, poly=savgol_poly)
+	filt = spectral_smooth(filt, vel_sf)
+	filt = ema_smooth_curve(filt, span=ema_span)
 	if atrial:
 		sys_sign = 1
 		dia_sign = -1
@@ -525,12 +677,37 @@ def analyze_component(comp, mean_curve, cycles, vel_sf=0.25, peak_thres=0.1, min
 		metrics[f'mean_{key}_strain_rate'] = mean
 		metrics[f'median_{key}_strain_rate'] = median
 		cycle_sr[key] = [float(v) for v in values[key]]
+	strain_info = cycle_strain_curves(filt, cycles, frame_rate, atrial=atrial)
+	if atrial:
+		for name, vals in (
+			('reservoir_strain', strain_info['reservoir_vals']),
+			('contractile_strain', strain_info['contractile_vals']),
+			('conduit_strain', strain_info['conduit_vals']),
+		):
+			peak, mean, median = aggregate_cycles(vals)
+			metrics[f'peak_{name}'] = peak
+			metrics[f'mean_{name}'] = mean
+			metrics[f'median_{name}'] = median
+	else:
+		peak, mean, median = aggregate_cycles(strain_info['peak_vals'])
+		metrics['peak_systolic_strain'] = peak
+		metrics['mean_peak_systolic_strain'] = mean
+		metrics['median_peak_systolic_strain'] = median
 	metrics['n_cycles'] = len(cycle_peaks)
 	plot_data = {
 		'mean_curve': filt,
 		'cycle_peaks': cycle_peaks,
 		'sys_sign': sys_sign,
 		'cycle_strain_rate': cycle_sr,
+		'strain_curve': strain_info['strain_curve'],
+		'strain_peak_idx': strain_info['peak_idx'],
+		'cycle_peak_systolic_strain': [float(v) for v in strain_info['peak_vals']],
+		'reservoir_idx': strain_info['reservoir_idx'],
+		'contractile_idx': strain_info['contractile_idx'],
+		'cycle_reservoir_strain': [float(v) for v in strain_info['reservoir_vals']],
+		'cycle_contractile_strain': [float(v) for v in strain_info['contractile_vals']],
+		'cycle_conduit_strain': [float(v) for v in strain_info['conduit_vals']],
+		'atrial': bool(atrial),
 	}
 	return metrics, plot_data
 
@@ -547,24 +724,47 @@ def _shade_cycles(ax, x, cycles, nframes, legend=False):
 
 def plot_segment_derived(ds, label, segment, plot_data, cycles, save_path):
 	comps = [comp for comp in COMPONENTS if comp in plot_data]
-	fig, axes = plt.subplots(nrows=1, ncols=len(comps), sharex=True, figsize=(5 * len(comps), 4), squeeze=False)
+	fig, axes = plt.subplots(
+		nrows=2, ncols=len(comps), sharex=True, figsize=(5 * len(comps), 7), squeeze=False)
 	x = np.arange(ds.nframes) * (1000.0 / ds.frame_rate)
 	for j, comp in enumerate(comps):
-		ax = axes[0][j]
 		pdata = plot_data[comp]
-		_shade_cycles(ax, x, cycles, ds.nframes, legend=(j == 0))
-		ax.plot(x, pdata['mean_curve'], 'k-', label='mean')
+		ax_sr = axes[0][j]
+		_shade_cycles(ax_sr, x, cycles, ds.nframes, legend=(j == 0))
+		ax_sr.plot(x, pdata['mean_curve'], 'k-', label='mean')
 		cps = pdata['cycle_peaks']
 		s_idx = [cp['s'] for cp in cps]
-		ax.plot(x[s_idx], pdata['mean_curve'][s_idx], 'r+', ms=10, label='s')
+		ax_sr.plot(x[s_idx], pdata['mean_curve'][s_idx], 'r+', ms=10, label='s')
 		for key, marker in (('e', 'b+'), ('a', 'c+')):
 			idx = [cp[key] for cp in cps]
-			ax.plot(x[idx], pdata['mean_curve'][idx], marker, ms=10, label=key)
-		ax.axhline(0, color='0.5', lw=0.5)
-		ax.set_ylabel('strain rate (1/s)')
-		ax.set_title(f'{segment.capitalize()} {label.upper()} {comp} mean')
-		ax.set_xlabel('Time (ms)')
-		ax.legend(loc='upper right', fontsize=6)
+			ax_sr.plot(x[idx], pdata['mean_curve'][idx], marker, ms=10, label=key)
+		ax_sr.axhline(0, color='0.5', lw=0.5)
+		ax_sr.set_ylabel('strain rate (1/s)')
+		ax_sr.set_title(
+			f'{segment.capitalize()} {label.upper()} {COMPONENT_TITLES[comp]} mean strain rate')
+		if j == 0:
+			ax_sr.legend(loc='upper right', fontsize=6)
+
+		ax_st = axes[1][j]
+		_shade_cycles(ax_st, x, cycles, ds.nframes, legend=(j == 0))
+		ax_st.plot(x, pdata['strain_curve'], 'k-', label='strain')
+		if pdata.get('atrial'):
+			res_idx = [int(i) for i in pdata['reservoir_idx'] if i is not None]
+			if res_idx:
+				ax_st.plot(x[res_idx], pdata['strain_curve'][res_idx], 'r+', ms=10, label='reservoir')
+			plat_idx = [int(i) for i in pdata['contractile_idx'] if i is not None]
+			if plat_idx:
+				ax_st.plot(x[plat_idx], pdata['strain_curve'][plat_idx], 'b+', ms=10, label='contractile')
+		else:
+			idx = [int(i) for i in pdata['strain_peak_idx'] if i is not None]
+			if idx:
+				ax_st.plot(x[idx], pdata['strain_curve'][idx], 'r+', ms=10, label='peak systolic')
+		ax_st.axhline(0, color='0.5', lw=0.5)
+		ax_st.set_ylabel('strain')
+		ax_st.set_title(f'{segment.capitalize()} {label.upper()} {comp} strain')
+		ax_st.set_xlabel('Time (ms)')
+		if j == 0:
+			ax_st.legend(loc='upper right', fontsize=6)
 	fig.tight_layout()
 	fig.savefig(save_path)
 	plt.close(fig)
@@ -572,6 +772,7 @@ def plot_segment_derived(ds, label, segment, plot_data, cycles, save_path):
 
 def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.25, peak_thres=0.1, min_dist=2,
 				  savgol_window=MEAN_SAVGOL_WINDOW, savgol_poly=MEAN_SAVGOL_POLY,
+				  ema_span=MEAN_EMA_SPAN,
 				  ref_filter_flag=True, ref_savgol_window=10, ref_savgol_poly=4,
 				  save_plots=True, verbose=False):
 	refs = compute_reference_points(ds, label, ref_filter_flag=ref_filter_flag,
@@ -607,12 +808,23 @@ def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.25, peak_thres=0.1, min_
 					comp, seg_curves[comp], cycles,
 					vel_sf=vel_sf, peak_thres=peak_thres, min_dist=min_dist,
 					savgol_window=savgol_window, savgol_poly=savgol_poly,
-					atrial=(label in ('ra', 'la')))
+					ema_span=ema_span, atrial=(label in ('ra', 'la')),
+					frame_rate=ds.frame_rate)
 				seg_plot_data[comp] = plot_data
 				for key, value in metrics.items():
 					result[f'{label}_{segment}_{comp}_{key}'] = value
 			details.setdefault('cycle_strain_rate', {})[segment] = {
 				comp: seg_plot_data[comp]['cycle_strain_rate'] for comp in seg_plot_data}
+			if label in ('ra', 'la'):
+				details.setdefault('cycle_reservoir_strain', {})[segment] = {
+					comp: seg_plot_data[comp]['cycle_reservoir_strain'] for comp in seg_plot_data}
+				details.setdefault('cycle_contractile_strain', {})[segment] = {
+					comp: seg_plot_data[comp]['cycle_contractile_strain'] for comp in seg_plot_data}
+				details.setdefault('cycle_conduit_strain', {})[segment] = {
+					comp: seg_plot_data[comp]['cycle_conduit_strain'] for comp in seg_plot_data}
+			else:
+				details.setdefault('cycle_peak_systolic_strain', {})[segment] = {
+					comp: seg_plot_data[comp]['cycle_peak_systolic_strain'] for comp in seg_plot_data}
 			details.setdefault('mean_curves', {})[segment] = {
 				comp: [float(v) for v in seg_curves[comp]] for comp in COMPONENTS}
 		except Exception:
@@ -622,6 +834,14 @@ def analyze_label(ds, label, cycles, plot_dir, vel_sf=0.25, peak_thres=0.1, min_
 				for key in PEAK_KEYS:
 					for stat in ('peak', 'mean', 'median'):
 						result[f'{label}_{segment}_{comp}_{stat}_{key}_strain_rate'] = np.nan
+				if label in ('ra', 'la'):
+					for metric in ('reservoir_strain', 'contractile_strain', 'conduit_strain'):
+						for stat in ('peak', 'mean', 'median'):
+							result[f'{label}_{segment}_{comp}_{stat}_{metric}'] = np.nan
+				else:
+					result[f'{label}_{segment}_{comp}_peak_systolic_strain'] = np.nan
+					result[f'{label}_{segment}_{comp}_mean_peak_systolic_strain'] = np.nan
+					result[f'{label}_{segment}_{comp}_median_peak_systolic_strain'] = np.nan
 				result[f'{label}_{segment}_{comp}_n_cycles'] = 0
 			continue
 		if save_plots:
@@ -679,6 +899,7 @@ def _select_chunk(file_list, nchunks, chunk_index):
 def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr_sys_ratio=0.333,
 						vel_sf=0.25, peak_thres=0.1, min_dist=2,
 						savgol_window=MEAN_SAVGOL_WINDOW, savgol_poly=MEAN_SAVGOL_POLY,
+						ema_span=MEAN_EMA_SPAN,
 						ref_filter_flag=True, ref_savgol_window=10, ref_savgol_poly=4,
 						save_plots=True, verbose=True, nchunks=1, chunk_index=0):
 	file_list = _select_chunk(list_hdf5_files(hdf5_folder), nchunks, chunk_index)
@@ -721,6 +942,7 @@ def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr
 					result, details = analyze_label(
 						ds, label, cycles, plot_dir, vel_sf=vel_sf, peak_thres=peak_thres,
 						min_dist=min_dist, savgol_window=savgol_window, savgol_poly=savgol_poly,
+						ema_span=ema_span,
 						ref_filter_flag=ref_filter_flag, ref_savgol_window=ref_savgol_window,
 						ref_savgol_poly=ref_savgol_poly, save_plots=save_plots,
 						verbose=verbose)
@@ -789,6 +1011,16 @@ def _master_rows(save_dir, label_list):
 						for stat in ('peak', 'mean', 'median'):
 							row[f'{stat}_{key}_strain_rate'] = data.get(
 								f'{label}_{segment}_{comp}_{stat}_{key}_strain_rate', np.nan)
+					row['peak_systolic_strain'] = data.get(
+						f'{label}_{segment}_{comp}_peak_systolic_strain', np.nan)
+					row['mean_peak_systolic_strain'] = data.get(
+						f'{label}_{segment}_{comp}_mean_peak_systolic_strain', np.nan)
+					row['median_peak_systolic_strain'] = data.get(
+						f'{label}_{segment}_{comp}_median_peak_systolic_strain', np.nan)
+					for metric in ('reservoir_strain', 'contractile_strain', 'conduit_strain'):
+						for stat in ('peak', 'mean', 'median'):
+							row[f'{stat}_{metric}'] = data.get(
+								f'{label}_{segment}_{comp}_{stat}_{metric}', np.nan)
 					rows.append(row)
 	return rows
 
@@ -816,6 +1048,7 @@ def parse_args(argv=None):
 	parser.add_argument('--vel-sf', type=float, default=0.25)
 	parser.add_argument('--savgol-window', type=int, default=MEAN_SAVGOL_WINDOW)
 	parser.add_argument('--savgol-poly', type=int, default=MEAN_SAVGOL_POLY)
+	parser.add_argument('--ema-span', type=int, default=MEAN_EMA_SPAN)
 	parser.add_argument('--peak-thres', type=float, default=0.1)
 	parser.add_argument('--min-dist', type=int, default=2)
 	parser.add_argument('--no-plots', action='store_true')
@@ -844,6 +1077,7 @@ if __name__ == '__main__':
 			min_dist=args.min_dist,
 			savgol_window=args.savgol_window,
 			savgol_poly=args.savgol_poly,
+			ema_span=args.ema_span,
 			save_plots=not args.no_plots,
 			verbose=not args.quiet,
 			nchunks=args.nchunks,
