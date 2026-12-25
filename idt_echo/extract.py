@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from tqdm import tqdm
 
 from idt_echo._version import __version__
 from idt_echo.config import IDTConfig
@@ -56,35 +57,38 @@ def extract_trajectories(
     # last batch to the full size reuses that recording; pairs are solved independently.
     pad_last = torch_device.type in ("cuda", "tpu")
     pair_start = 0
-    while pair_start < n_pairs:
-        this = min(batch, n_pairs - pair_start)
-        left = clip[pair_start : pair_start + this]
-        right = clip[pair_start + 1 : pair_start + 1 + this]
-        if pad_last and this < batch:
-            extra = batch - this
-            left = torch.cat([left, left[-1:].expand(extra, -1, -1, -1)])
-            right = torch.cat([right, right[-1:].expand(extra, -1, -1, -1)])
-        try:
-            flow_fields = estimator.calc_batch(left, right)[:this]
-        except Exception as exc:
-            if _is_oom(exc) and this > 1:
-                batch = max(1, this // 2)
-                _empty_cache(torch_device)
-                if progress:
-                    print(f"DeepFlow batch reduced to {batch} after running out of memory", flush=True)
-                continue
-            raise
+    progress_bar = tqdm(total=n_pairs, disable=not progress)
+    try:
+        while pair_start < n_pairs:
+            this = min(batch, n_pairs - pair_start)
+            left = clip[pair_start : pair_start + this]
+            right = clip[pair_start + 1 : pair_start + 1 + this]
+            if pad_last and this < batch:
+                extra = batch - this
+                left = torch.cat([left, left[-1:].expand(extra, -1, -1, -1)])
+                right = torch.cat([right, right[-1:].expand(extra, -1, -1, -1)])
+            try:
+                flow_fields = estimator.calc_batch(left, right)[:this]
+            except Exception as exc:
+                if _is_oom(exc) and this > 1:
+                    batch = max(1, this // 2)
+                    _empty_cache(torch_device)
+                    if progress:
+                        print(f"DeepFlow batch reduced to {batch} after running out of memory", flush=True)
+                    continue
+                raise
 
-        for offset in range(this):
-            pair_index = pair_start + offset
-            if progress:
-                print(f"frame {start + pair_index + 1}/{start + n_pairs}", flush=True)
-            curr_t = clip[pair_index + 1, 0].to(dtype=torch.float32)
-            raw_flow_t = flow_fields[offset]
-            tracker.step(curr_t, raw_flow_t, frame_index=pair_index + 1)
-            if config.keep_flow:
-                flow_raw_list.append(flow_to_numpy(raw_flow_t).astype(np.float32))
-        pair_start += this
+            for offset in range(this):
+                pair_index = pair_start + offset
+                curr_t = clip[pair_index + 1, 0].to(dtype=torch.float32)
+                raw_flow_t = flow_fields[offset]
+                tracker.step(curr_t, raw_flow_t, frame_index=pair_index + 1)
+                if config.keep_flow:
+                    flow_raw_list.append(flow_to_numpy(raw_flow_t).astype(np.float32))
+                progress_bar.update(1)
+            pair_start += this
+    finally:
+        progress_bar.close()
 
     attrs = {
         "source_path": cine.path,
