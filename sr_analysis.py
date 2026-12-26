@@ -35,6 +35,7 @@ MIN_DISTANCE_CM = 1e-4
 MEAN_EMA_SPAN = 5
 EMA_CYCLE_DIVISOR = 17
 CONTRACTILE_PLATEAU_MS = 50.0
+SYS_PEAK_BUFFER_FRAMES = 3
 RATIO_DENOM_MIN = 1e-8
 COUPLING_PAIRS = (('rv', 'ra'), ('lv', 'la'))
 
@@ -481,13 +482,14 @@ def pick_cycle_peaks(filt_sys, filt_dia, cycles, peak_thres=0.1, min_dist=2, sys
 	for cycle in cycles:
 		s_start, s_stop = cycle['sys']
 		d_start, d_stop = cycle['dia']
+		s_search_stop = min(int(s_stop) + SYS_PEAK_BUFFER_FRAMES, int(d_stop))
 		two_thirds = int(np.floor((d_stop - d_start) * 2 / 3))
 		e_start, e_stop = d_start, d_start + two_thirds
 		a_start = e_stop + 1
 		a_stop = d_stop + 1
 		cycle_peaks.append({
 			'R_start': int(s_start),
-			's': _window_peak(sys_signed, sys_peaks_i, s_start, s_stop, np.argmax),
+			's': _window_peak(sys_signed, sys_peaks_i, s_start, s_search_stop, np.argmax),
 			'e': _window_peak(dia_curve, dia_peaks_i, e_start, e_stop, dia_fallback),
 			'a': _window_peak(dia_curve, dia_peaks_i, a_start, a_stop, dia_fallback),
 			'R_end': int(d_stop),

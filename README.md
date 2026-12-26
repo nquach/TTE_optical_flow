@@ -38,7 +38,7 @@ Override that directory with `--checkpoint`.
 ## calculate_sr.py
 
 ```bash
-python calculate_sr.py --dcm-folder DIR --output-folder OUT [--clahe] [--flipLR] [--recalculate] [--nchunks 1] [--chunk-index 0]
+python calculate_sr.py --dcm-folder DIR --output-folder OUT [--clahe] [--flipLR] [--recalculate] [--nchunks 1] [--chunk-index 0] [--timing]
 ```
 
 Each `.dcm` file must contain pixel spacing, frame rate, and `RWaveTimeVector`. Missing any of those fields flags the file, records it under `OUT/skipped/skipped_dicoms.txt`, and skips HDF5 writing.
@@ -53,7 +53,9 @@ Each `.dcm` file must contain pixel spacing, frame rate, and `RWaveTimeVector`. 
 
 Dense trajectory extraction solves raw DeepFlow pairs in batches of `--flow-batch` (default 4), then walks those fields through the tracker one frame at a time. `flow_raw` is still written for every pair.
 
-Other flags: `--checkpoint`, `--seg-batch` (default 4), `--flow-batch` (default 4), `--compression` (gzip level, default 4; 0 disables compression), `--no-compile-flow`, `--quiet`.
+`--timing` prints one line after each processed cine with average time per frame for segmentation, optical flow, trajectory extraction, and total computation. Segmentation time covers RGB conversion of the grayscale clip, SAM inference, and mask cleaning. Total computation starts after the DICOM pixel array is read and metadata checks pass, and stops after trajectories return. It includes grayscale conversion, optional CLAHE and left-right flip, segmentation, optical flow, and trajectories. DICOM read and HDF5 write are excluded. Segmentation, flow, trajectory, and total times all divide by the cine frame count.
+
+Other flags: `--checkpoint`, `--seg-batch` (default 4), `--flow-batch` (default 4), `--compression` (gzip level, default 4; 0 disables compression), `--no-compile-flow`, `--quiet`, `--timing`.
 
 Outputs land in `OUT/hdf5_files/{stem}.hdf5`:
 
@@ -96,7 +98,7 @@ Strain rate at each kept tracked point comes from the 2D strain-rate tensor of r
 
 Each frame is summarized by the mean tracked-point strain rate. Empty frames carry forward the previous mean. The mean curve is bidirectional EMA smoothed. EMA span is adaptive: one seventeenth of the mean R-R interval in frames, using `RWaveTime` and frame rate. `--ema-span` default `5` is used only when adaptive span cannot be computed.
 
-Ventricular systolic shortening is negative for total and longitudinal strain rate, so `s` is the systolic minimum and `e`/`a` are diastolic maxima. Ventricular radial strain rate is positive in systole and negative in diastole, so radial `s` is the positive systolic peak and radial `e`/`a` are negative. Peaks `s`, `e`, and `a` are taken from the mean curve after R-wave gating (`--rr-sys-ratio` default `0.333`; diastole split into first 2/3 = `e` and last 1/3 = `a`). Ventricles are also split into base, mid, and apex by distance from the apex. Atrial total and longitudinal peak picking is inverted relative to the ventricles: `s` is the positive reservoir peak in ventricular systole, and `e`/`a` are the negative conduit and booster peaks. Atrial radial peaks are inverted relative to atrial total and longitudinal peaks: radial `s` is negative in ventricular systole, and radial `e`/`a` are positive.
+Ventricular systolic shortening is negative for total and longitudinal strain rate, so `s` is the systolic minimum and `e`/`a` are diastolic maxima. Ventricular radial strain rate is positive in systole and negative in diastole, so radial `s` is the positive systolic peak and radial `e`/`a` are negative. Peaks `s`, `e`, and `a` are taken from the mean curve after R-wave gating (`--rr-sys-ratio` default `0.333`; diastole split into first 2/3 = `e` and last 1/3 = `a`). Strain-rate `s` is searched from systole start through 3 frames after systole end, clipped to the cycle end. Ventricles are also split into base, mid, and apex by distance from the apex. Atrial total and longitudinal peak picking is inverted relative to the ventricles: `s` is the positive reservoir peak in ventricular systole, and `e`/`a` are the negative conduit and booster peaks. Atrial radial peaks are inverted relative to atrial total and longitudinal peaks: radial `s` is negative in ventricular systole, and radial `e`/`a` are positive.
 
 Strain is the time integral of each smoothed strain-rate curve over one cardiac cycle. Strain is reset to 0 at the cycle start and stored as a fraction. Every chamber and component then uses the same `s`/`e`/`a` strain distances: `s` is the reservoir analog, `e` is the conduit analog, and `a` is the contractile analog.
 

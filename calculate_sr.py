@@ -12,6 +12,7 @@ import gc
 import json
 import os
 import sys
+import time
 import traceback
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
@@ -78,6 +79,17 @@ def _empty_cache(device):
 		torch.cuda.empty_cache()
 	elif device.type == 'mps' and hasattr(torch, 'mps'):
 		torch.mps.empty_cache()
+
+
+def _synchronize(device):
+	if device.type == 'cuda':
+		torch.cuda.synchronize()
+	elif device.type == 'mps' and hasattr(torch, 'mps'):
+		torch.mps.synchronize()
+
+
+def _seconds_per_frame(seconds, nframes):
+	return float(seconds) / float(max(int(nframes), 1))
 
 
 def _is_oom(exc):
@@ -418,7 +430,7 @@ def load_segmentor(checkpoint_dir=None, device=None):
 
 def process_video(dcm_path, save_path, skip_dir, segmentor, device, clahe=False,
 				  flipLR=False, verbose=True, seg_batch=4, compression=4,
-				  compile_flow=True, flow_batch=4):
+				  compile_flow=True, flow_batch=4, timing=False):
 	if verbose:
 		print('Opening file ' + dcm_path)
 	try:
@@ -446,6 +458,12 @@ def process_video(dcm_path, save_path, skip_dir, segmentor, device, clahe=False,
 		_append_skip(skip_dir, os.path.basename(dcm_path), 'missing:' + ','.join(missing))
 		return False
 
+	if timing:
+		_synchronize(device)
+		compute_started = time.perf_counter()
+	else:
+		compute_started = None
+
 	pixels = _maybe_rgb(ds, pixels)
 	frames = _ensure_rgb_movie(pixels, verbose=verbose)
 	if flipLR:
@@ -465,8 +483,18 @@ def process_video(dcm_path, save_path, skip_dir, segmentor, device, clahe=False,
 		flow_gray = gray_to_uint8(echo)
 		echo_saved = echo
 
+	if timing:
+		_synchronize(device)
+		seg_started = time.perf_counter()
+	else:
+		seg_started = None
 	mask_dict = predict_movie(gray_to_rgb(flow_gray), segmentor, device,
 							  seg_batch=seg_batch, verbose=verbose)
+	if timing:
+		_synchronize(device)
+		seg_seconds = time.perf_counter() - seg_started
+	else:
+		seg_seconds = None
 	if mask_dict is None:
 		_append_skip(skip_dir, os.path.basename(dcm_path), 'segmentation_failed')
 		return False
@@ -503,7 +531,11 @@ def process_video(dcm_path, save_path, skip_dir, segmentor, device, clahe=False,
 		compile_flow=compile_flow,
 		progress=verbose,
 		flow_batch=flow_batch,
+		timing=timing,
 	)
+	if timing:
+		_synchronize(device)
+		total_seconds = time.perf_counter() - compute_started
 	if tracks.flow_raw is None:
 		print('ERROR raw flow was not returned by IDT')
 		_append_skip(skip_dir, os.path.basename(dcm_path), 'missing_raw_flow')
@@ -526,13 +558,24 @@ def process_video(dcm_path, save_path, skip_dir, segmentor, device, clahe=False,
 	_write_hdf5(save_path, echo_saved, flow_raw, tracks, mask_dict, meta, rwave, compression)
 	if verbose:
 		print(f'Wrote {save_path} with {tracks.n_tracks} tracks')
+	if timing:
+		nframes = int(echo_saved.shape[0])
+		flow_seconds = 0.0 if tracks.flow_seconds is None else float(tracks.flow_seconds)
+		traj_seconds = 0.0 if tracks.traj_seconds is None else float(tracks.traj_seconds)
+		print(
+			f'Timing {os.path.basename(dcm_path)}: '
+			f'segmentation {_seconds_per_frame(seg_seconds, nframes):.4f} s/frame, '
+			f'flow {_seconds_per_frame(flow_seconds, nframes):.4f} s/frame, '
+			f'trajectories {_seconds_per_frame(traj_seconds, nframes):.4f} s/frame, '
+			f'total {_seconds_per_frame(total_seconds, nframes):.4f} s/frame'
+		)
 	return True
 
 
 def process_folder(dcm_folder, output_folder, segmentor, device, clahe=False,
 				   flipLR=False, verbose=True, recalculate=False, seg_batch=4,
 				   compression=4, compile_flow=True, nchunks=1, chunk_index=0,
-				   flow_batch=4):
+				   flow_batch=4, timing=False):
 	hdf5_dir = os.path.join(output_folder, 'hdf5_files')
 	skip_dir = os.path.join(output_folder, 'skipped')
 	os.makedirs(hdf5_dir, exist_ok=True)
@@ -568,7 +611,7 @@ def process_folder(dcm_folder, output_folder, segmentor, device, clahe=False,
 				dcm_path, save_path, skip_dir, segmentor, device,
 				clahe=clahe, flipLR=flipLR, verbose=verbose, seg_batch=seg_batch,
 				compression=compression, compile_flow=compile_flow,
-				flow_batch=flow_batch)
+				flow_batch=flow_batch, timing=timing)
 		except Exception:
 			traceback.print_exc()
 			print(f'An error occurred. Skipping {filename}')
@@ -595,6 +638,9 @@ def parse_args(argv=None):
 	parser.add_argument('--nchunks', type=int, default=1, help='Split the DICOM list into this many chunks')
 	parser.add_argument('--chunk-index', type=int, default=0, help='Chunk to process, from 0 to nchunks-1')
 	parser.add_argument('--quiet', action='store_true', help='Reduce progress printing')
+	parser.add_argument(
+		'--timing', action='store_true',
+		help='Print per-cine average time per frame for segmentation, optical flow, trajectories, and total computation')
 	return parser.parse_args(argv)
 
 
@@ -617,4 +663,5 @@ if __name__ == '__main__':
 		nchunks=args.nchunks,
 		chunk_index=args.chunk_index,
 		flow_batch=args.flow_batch,
+		timing=args.timing,
 	)

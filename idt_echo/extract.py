@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import time
 from pathlib import Path
 
 import numpy as np
@@ -27,12 +28,18 @@ def extract_trajectories(
     progress: bool = False,
     flow_batch: int = 4,
     flow: np.ndarray | torch.Tensor | None = None,
+    timing: bool = False,
 ) -> TrajectorySet:
     """Extract dense trajectories from a DICOM cine or grayscale frames.
 
     When ``flow`` is provided, it must be pixel displacements with shape
     ``(N-1, H, W, 2)`` or ``(N-1, 2, H, W)``. DeepFlow is skipped and those
     fields are tracked one frame at a time.
+
+    When ``timing`` is true, the returned set stores ``flow_seconds`` for
+    DeepFlow setup and ``calc_batch``, and ``traj_seconds`` for tracker
+    start, each ``tracker.step``, and packing. CUDA and MPS are synchronized
+    before those timers stop.
     """
 
     config = config or IDTConfig()
@@ -52,11 +59,15 @@ def extract_trajectories(
 
     tracker = DenseTracker(config, torch_device)
     flow_raw_list: list[np.ndarray] = []
+    flow_seconds = 0.0
+    traj_seconds = 0.0
 
     clip = torch.as_tensor(np.ascontiguousarray(frames), device=torch_device)
     if clip.ndim == 3:
         clip = clip.unsqueeze(1)
+    traj_mark = _timing_mark(torch_device, timing)
     tracker.start(clip[0, 0].to(dtype=torch.float32))
+    traj_seconds += _timing_elapsed(torch_device, traj_mark)
 
     progress_bar = tqdm(total=n_pairs, disable=not progress)
     try:
@@ -64,12 +75,16 @@ def extract_trajectories(
             for pair_index in range(n_pairs):
                 curr_t = clip[pair_index + 1, 0].to(dtype=torch.float32)
                 raw_flow_t = _flow_field_tensor(saved_flow[pair_index], torch_device)
+                traj_mark = _timing_mark(torch_device, timing)
                 tracker.step(curr_t, raw_flow_t, frame_index=pair_index + 1)
+                traj_seconds += _timing_elapsed(torch_device, traj_mark)
                 if config.keep_flow:
                     flow_raw_list.append(flow_to_numpy(raw_flow_t).astype(np.float32))
                 progress_bar.update(1)
         else:
+            flow_mark = _timing_mark(torch_device, timing)
             estimator = FlowEstimator(torch_device, compile=compile_flow)
+            flow_seconds += _timing_elapsed(torch_device, flow_mark)
             # CUDA graphs and TorchTPU executables are recorded per input shape. Padding the
             # last batch to the full size reuses that recording; pairs are solved independently.
             pad_last = torch_device.type in ("cuda", "tpu")
@@ -82,9 +97,11 @@ def extract_trajectories(
                     extra = batch - this
                     left = torch.cat([left, left[-1:].expand(extra, -1, -1, -1)])
                     right = torch.cat([right, right[-1:].expand(extra, -1, -1, -1)])
+                flow_mark = _timing_mark(torch_device, timing)
                 try:
                     flow_fields = estimator.calc_batch(left, right)[:this]
                 except Exception as exc:
+                    flow_seconds += _timing_elapsed(torch_device, flow_mark)
                     if _is_oom(exc) and this > 1:
                         batch = max(1, this // 2)
                         _empty_cache(torch_device)
@@ -92,12 +109,15 @@ def extract_trajectories(
                             print(f"DeepFlow batch reduced to {batch} after running out of memory", flush=True)
                         continue
                     raise
+                flow_seconds += _timing_elapsed(torch_device, flow_mark)
 
                 for offset in range(this):
                     pair_index = pair_start + offset
                     curr_t = clip[pair_index + 1, 0].to(dtype=torch.float32)
                     raw_flow_t = flow_fields[offset]
+                    traj_mark = _timing_mark(torch_device, timing)
                     tracker.step(curr_t, raw_flow_t, frame_index=pair_index + 1)
+                    traj_seconds += _timing_elapsed(torch_device, traj_mark)
                     if config.keep_flow:
                         flow_raw_list.append(flow_to_numpy(raw_flow_t).astype(np.float32))
                     progress_bar.update(1)
@@ -119,12 +139,18 @@ def extract_trajectories(
         "photometric": cine.photometric,
         "params": str(config.to_dict()),
     }
+    traj_mark = _timing_mark(torch_device, timing)
     flow_raw = np.stack(flow_raw_list, axis=0) if flow_raw_list else None
-    return pack_trajectories(
+    tracks = pack_trajectories(
         tracker.finished,
         attrs,
         flow_raw=flow_raw,
     )
+    traj_seconds += _timing_elapsed(torch_device, traj_mark)
+    if timing:
+        tracks.flow_seconds = float(flow_seconds)
+        tracks.traj_seconds = float(traj_seconds)
+    return tracks
 
 
 def _as_saved_flow(
@@ -185,6 +211,27 @@ def _as_cine(source: str | Path | np.ndarray | EchoCine) -> EchoCine:
         photometric="MONOCHROME2",
         heart_rate=None,
     )
+
+
+def _synchronize(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    elif device.type == "mps" and hasattr(torch, "mps"):
+        torch.mps.synchronize()
+
+
+def _timing_mark(device: torch.device, timing: bool) -> float | None:
+    if not timing:
+        return None
+    _synchronize(device)
+    return time.perf_counter()
+
+
+def _timing_elapsed(device: torch.device, started: float | None) -> float:
+    if started is None:
+        return 0.0
+    _synchronize(device)
+    return time.perf_counter() - started
 
 
 def _empty_cache(device: torch.device) -> None:

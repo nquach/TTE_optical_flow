@@ -27,6 +27,8 @@ class TrajectorySet:
     attrs: dict = field(default_factory=dict)
     flow_raw: np.ndarray | None = None
     flow_warped: np.ndarray | None = None
+    flow_seconds: float | None = None
+    traj_seconds: float | None = None
 
     @property
     def n_tracks(self) -> int:
