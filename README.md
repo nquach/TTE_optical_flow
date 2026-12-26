@@ -77,7 +77,7 @@ Outputs land in `OUT/hdf5_files/{stem}.hdf5`:
 python sr_analysis.py --output-folder OUT --labels rv lv ra la [--recalculate] [--nchunks 1] [--chunk-index 0]
 ```
 
-`--hdf5-folder` overrides the default `OUT/hdf5_files`. Existing `{label}_derived` pickles are skipped unless `--recalculate` is set. `--nchunks` (default 1) and `--chunk-index` (default 0) select one slice of the sorted HDF5 list. When `nchunks` is greater than 1, the run skips `master_strain_rate.csv` and writes `errors/error_filelist_chunk{index}.pkl` and `errors/no_rtime_chunk{index}.pkl`. After every chunk finishes, rebuild the CSV with:
+`--hdf5-folder` overrides the default `OUT/hdf5_files`. Existing `{label}_derived` pickles are skipped unless `--recalculate` is set. `--nchunks` (default 1) and `--chunk-index` (default 0) select one slice of the sorted HDF5 list. When `nchunks` is greater than 1, the run skips `master_strain_rate.csv` and the strain coupling CSV, and writes `errors/error_filelist_chunk{index}.pkl` and `errors/no_rtime_chunk{index}.pkl`. After every chunk finishes, rebuild those CSVs with:
 
 ```bash
 python sr_analysis.py --output-folder OUT --labels rv lv ra la --aggregate-only
@@ -96,15 +96,23 @@ Strain rate at each kept tracked point comes from the 2D strain-rate tensor of r
 
 Each frame is summarized by the mean tracked-point strain rate. Empty frames carry forward the previous mean. The mean curve is bidirectional EMA smoothed. EMA span is adaptive: one seventeenth of the mean R-R interval in frames, using `RWaveTime` and frame rate. `--ema-span` default `5` is used only when adaptive span cannot be computed.
 
-Ventricular systolic shortening is negative for total, radial, and longitudinal strain rate. Peaks `s`, `e`, and `a` are taken from the mean curve after R-wave gating (`--rr-sys-ratio` default `0.333`; diastole split into first 2/3 = `e` and last 1/3 = `a`). Ventricles are also split into base, mid, and apex by distance from the apex. Atrial peak picking is inverted relative to the ventricles: `s` is the positive reservoir peak in ventricular systole, and `e`/`a` are the negative conduit and booster peaks.
+Ventricular systolic shortening is negative for total and longitudinal strain rate, so `s` is the systolic minimum and `e`/`a` are diastolic maxima. Ventricular radial strain rate is positive in systole and negative in diastole, so radial `s` is the positive systolic peak and radial `e`/`a` are negative. Peaks `s`, `e`, and `a` are taken from the mean curve after R-wave gating (`--rr-sys-ratio` default `0.333`; diastole split into first 2/3 = `e` and last 1/3 = `a`). Ventricles are also split into base, mid, and apex by distance from the apex. Atrial total and longitudinal peak picking is inverted relative to the ventricles: `s` is the positive reservoir peak in ventricular systole, and `e`/`a` are the negative conduit and booster peaks. Atrial radial peaks are inverted relative to atrial total and longitudinal peaks: radial `s` is negative in ventricular systole, and radial `e`/`a` are positive.
 
-Peak systolic strain is the time integral of each smoothed strain-rate curve over one cardiac cycle. Strain is reset to 0 at the cycle start and stored as a fraction. Ventricles take the most negative value on that cycle curve. Peak, mean, and median peak systolic strain are saved over cardiac cycles for ventricular chambers, segments, and components.
+Strain is the time integral of each smoothed strain-rate curve over one cardiac cycle. Strain is reset to 0 at the cycle start and stored as a fraction. Every chamber and component then uses the same `s`/`e`/`a` strain distances: `s` is the reservoir analog, `e` is the conduit analog, and `a` is the contractile analog.
 
-Atrial strain uses the same integrated curve. The cycle minimum is the most negative strain in the cardiac cycle. The reservoir peak is the most positive strain from systole start through the first half of diastole. Reservoir strain is the reservoir peak minus the cycle minimum. Contractile strain is the median of the flattest 50 ms window in the second half of diastole, minus the cycle minimum. Conduit strain is reservoir strain minus contractile strain. Peak, mean, and median reservoir, contractile, and conduit strain are saved over cardiac cycles for `ra` and `la`. Atrial strain plots mark these measurements with dashed lines at the cycle minimum, reservoir peak, and contractile plateau, and with arrows from the cycle minimum to the reservoir peak and contractile plateau. Existing `{label}_derived` pickles are skipped unless `--recalculate` is set.
+Positive-peak strain applies to atrial total and longitudinal curves and to ventricular radial curves. The cycle minimum is the most negative strain in the cardiac cycle. The `s` peak is the most positive strain from systole start through the first half of diastole. `s` is that peak minus the cycle minimum. `a` is the median of the flattest 50 ms window in the second half of diastole, minus the cycle minimum. `e` is `s` minus `a`.
+
+Negative-peak strain applies to atrial radial curves and to ventricular total and longitudinal curves. The cycle maximum is the most positive strain in the cardiac cycle. The `s` peak is the most negative strain from systole start through the first half of diastole. `s` is that peak minus the cycle maximum. `a` is the same late-diastolic plateau minus the cycle maximum. `e` is `s` minus `a`.
+
+Peak, mean, and median `s`, `e`, and `a` strain are saved over cardiac cycles for every chamber, segment, and component. Strain plots mark these measurements with dashed lines at the cycle reference, `s` peak, and `a` plateau, and with arrows from the cycle reference to the `s` peak and `a` plateau. Existing `{label}_derived` pickles are skipped unless `--recalculate` is set.
+
+Each chamber and segment also stores `rl` ratios: `|radial| / |longitudinal|` at that component’s own `s`/`e`/`a` peak, then mean and median over cycles. Ratios use magnitudes. The same `rl` measurement is saved for strain-rate peaks and for strain `s`/`e`/`a` distances.
+
+Coupling ratios are `|ventricle| / |atrium|` for `rv/ra` and `lv/la`, using the global-segment `s`/`e`/`a` values of each component. Strain-rate coupling and strain coupling are both saved, per cycle, then mean and median. Area-rate and other area metrics are not computed.
 
 Plots are `{stem}_{segment}_{label}_strain_rate.png`. Each figure has two rows: strain rate on top and strain on the bottom, with total, radial, and longitudinal columns. Titles use those whole words and omit `mean`. The master CSV has one row per file, label, segment, and component, with columns:
 
-`Filename`, `label`, `method`, `curve_summary`, `segment`, `component`, `n_cycles`, `peak`/`mean`/`median` of `s`/`e`/`a` strain rate, ventricular `peak_systolic_strain`/`mean_peak_systolic_strain`/`median_peak_systolic_strain`, and atrial `peak`/`mean`/`median` of `reservoir_strain`/`contractile_strain`/`conduit_strain`.
+`Filename`, `label`, `method`, `curve_summary`, `segment`, `component`, `n_cycles`, `peak`/`mean`/`median` of `s`/`e`/`a` strain rate, `peak`/`mean`/`median` of `s`/`e`/`a` strain, and mean/median `rl` ratios for strain rate and strain. The segment `rl` values are repeated on each component row for that segment.
 
 Outputs:
 
@@ -114,6 +122,8 @@ OUT/
   {label}_derived/pkl_files/
   {label}_derived/plots/
   master_strain_rate.csv
+  sr_coupling_derived/pkl_files/
+  sr_coupling_derived/csv/sr_coupling_derived_data.csv
 ```
 
 ## OF_analysis.py

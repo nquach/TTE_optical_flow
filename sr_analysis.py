@@ -35,6 +35,8 @@ MIN_DISTANCE_CM = 1e-4
 MEAN_EMA_SPAN = 5
 EMA_CYCLE_DIVISOR = 17
 CONTRACTILE_PLATEAU_MS = 50.0
+RATIO_DENOM_MIN = 1e-8
+COUPLING_PAIRS = (('rv', 'ra'), ('lv', 'la'))
 
 
 def safe_makedir(path):
@@ -466,8 +468,8 @@ def _window_peak(curve, peaks_i, start, stop, fallback):
 def pick_cycle_peaks(filt_sys, filt_dia, cycles, peak_thres=0.1, min_dist=2, sys_sign=1, dia_sign=1):
 	sys_signed = sys_sign * filt_sys
 	sys_peaks_i = peakutils.peak.indexes(sys_signed, thres=peak_thres, min_dist=min_dist)
-	# Ventricles keep the original diastolic search on filt_dia with an argmin
-	# fallback. Atria use dia_sign=-1 so e/a are the most negative peaks.
+	# Positive dia_sign searches filt_dia with an argmin fallback.
+	# Negative dia_sign searches -filt_dia so e/a are the most negative peaks.
 	if dia_sign < 0:
 		dia_curve = -np.asarray(filt_dia, dtype=np.float64)
 		dia_fallback = np.argmax
@@ -500,6 +502,71 @@ def aggregate_cycles(vals):
 	return float(vals[np.argmax(np.abs(vals))]), float(np.mean(vals)), float(np.median(vals))
 
 
+def safe_ratio(num, den):
+	"""Elementwise num/den. A non-finite input or a tiny denominator becomes NaN."""
+	num = np.asarray(num, dtype=np.float64)
+	den = np.asarray(den, dtype=np.float64)
+	try:
+		num, den = np.broadcast_arrays(num, den)
+	except ValueError:
+		return np.full(np.atleast_1d(np.asarray(num)).shape, np.nan, dtype=np.float64)
+	out = np.full(num.shape, np.nan, dtype=np.float64)
+	ok = np.isfinite(num) & np.isfinite(den) & (np.abs(den) >= RATIO_DENOM_MIN)
+	np.divide(num, den, out=out, where=ok)
+	return out
+
+
+def paired_ratio(num, den):
+	"""safe_ratio after aligning two sequences to the shorter length."""
+	num = np.asarray(list(num), dtype=np.float64).ravel()
+	den = np.asarray(list(den), dtype=np.float64).ravel()
+	n = min(int(num.size), int(den.size))
+	if n == 0:
+		return np.full(0, np.nan, dtype=np.float64)
+	return safe_ratio(np.abs(num[:n]), np.abs(den[:n]))
+
+
+def mean_median(vals):
+	"""Mean and median of the finite values. Both are NaN when none are finite."""
+	vals = np.asarray(vals, dtype=np.float64).ravel()
+	vals = vals[np.isfinite(vals)]
+	if vals.size == 0:
+		return np.nan, np.nan
+	return float(np.mean(vals)), float(np.median(vals))
+
+
+def rl_column_names(label, segment):
+	cols = []
+	for kind in ('sr', 'strain'):
+		for key in PEAK_KEYS:
+			cols.append(f'{label}_{segment}_rl_ratio_{kind}_mean_{key}')
+			cols.append(f'{label}_{segment}_rl_ratio_{kind}_median_{key}')
+	return cols
+
+
+def _cycle_peak_map(plot_data, kind):
+	if kind == 'sr':
+		return plot_data.get('cycle_strain_rate') or {}
+	return {
+		's': plot_data.get('cycle_s_strain', []),
+		'e': plot_data.get('cycle_e_strain', []),
+		'a': plot_data.get('cycle_a_strain', []),
+	}
+
+
+def rl_ratio_columns(label, segment, rad_plot, long_plot):
+	"""Per-cycle |rad| / |long| at each component's own s/e/a peak, then mean and median."""
+	cols = {}
+	for kind in ('sr', 'strain'):
+		rad_vals = _cycle_peak_map(rad_plot, kind)
+		long_vals = _cycle_peak_map(long_plot, kind)
+		for key in PEAK_KEYS:
+			mean, median = mean_median(paired_ratio(rad_vals.get(key, []), long_vals.get(key, [])))
+			cols[f'{label}_{segment}_rl_ratio_{kind}_mean_{key}'] = mean
+			cols[f'{label}_{segment}_rl_ratio_{kind}_median_{key}'] = median
+	return cols
+
+
 def integrate_cycle_strain(sr_curve, start, stop, dt):
 	"""Trapezoidal integral of strain rate over one cycle, reset to 0 at start."""
 	start = int(start)
@@ -515,16 +582,6 @@ def integrate_cycle_strain(sr_curve, start, stop, dt):
 	return strain
 
 
-def peak_systolic_strain_index(strain_cycle, atrial=False):
-	"""Ventricles take the cycle minimum; atria take the cycle maximum."""
-	arr = np.asarray(strain_cycle, dtype=np.float64)
-	if arr.size == 0 or not np.any(np.isfinite(arr)):
-		return None
-	if atrial:
-		return int(np.nanargmax(arr))
-	return int(np.nanargmin(arr))
-
-
 def diastole_half_index(cycle):
 	"""Last frame of the first half of diastole."""
 	d_start, d_stop = int(cycle['dia'][0]), int(cycle['dia'][1])
@@ -537,6 +594,29 @@ def cycle_min_index(strain_cycle):
 	if arr.size == 0 or not np.any(np.isfinite(arr)):
 		return None
 	return int(np.nanargmin(arr))
+
+
+def cycle_max_index(strain_cycle):
+	"""Index of the most positive strain in one integrated cycle."""
+	arr = np.asarray(strain_cycle, dtype=np.float64)
+	if arr.size == 0 or not np.any(np.isfinite(arr)):
+		return None
+	return int(np.nanargmax(arr))
+
+
+def strain_peak_index(strain_cycle, positive_peak):
+	"""Most positive or most negative strain index in a window."""
+	arr = np.asarray(strain_cycle, dtype=np.float64)
+	if arr.size == 0 or not np.any(np.isfinite(arr)):
+		return None
+	if positive_peak:
+		return int(np.nanargmax(arr))
+	return int(np.nanargmin(arr))
+
+
+def strain_uses_positive_peak(atrial, comp):
+	"""Atrial tot/long and ventricular radial strain use the positive-peak method."""
+	return bool(atrial) != (comp == 'rad')
 
 
 def contractile_plateau_strain(strain_curve, cycle, frame_rate):
@@ -566,90 +646,71 @@ def contractile_plateau_strain(strain_curve, cycle, frame_rate):
 	return best_med, int(best_lo + nwin // 2)
 
 
-def cycle_strain_curves(sr_curve, cycles, frame_rate, atrial=False):
-	"""Integrate each R-R cycle and pick ventricular or atrial strain metrics."""
+def cycle_strain_curves(sr_curve, cycles, frame_rate, atrial=False, comp='tot'):
+	"""Integrate each R-R cycle and measure signed s/e/a strain distances."""
 	sr_curve = np.asarray(sr_curve, dtype=np.float64)
 	nframes = int(sr_curve.size)
 	dt = 1.0 / float(frame_rate)
+	positive_peak = strain_uses_positive_peak(atrial, comp)
 	strain_curve = np.full(nframes, np.nan, dtype=np.float64)
-	peak_idx = []
-	peak_vals = []
-	reservoir_idx = []
-	reservoir_vals = []
-	contractile_idx = []
-	contractile_vals = []
-	conduit_vals = []
-	min_idx = []
+	s_idx = []
+	s_vals = []
+	a_idx = []
+	a_vals = []
+	e_vals = []
+	ref_idx = []
 	for cycle in cycles:
 		start = int(cycle['sys'][0])
 		stop = int(cycle['dia'][1])
 		if start < 0 or stop >= nframes or stop < start:
-			peak_idx.append(None)
-			peak_vals.append(np.nan)
-			reservoir_idx.append(None)
-			reservoir_vals.append(np.nan)
-			contractile_idx.append(None)
-			contractile_vals.append(np.nan)
-			conduit_vals.append(np.nan)
-			min_idx.append(None)
+			s_idx.append(None)
+			s_vals.append(np.nan)
+			a_idx.append(None)
+			a_vals.append(np.nan)
+			e_vals.append(np.nan)
+			ref_idx.append(None)
 			continue
 		seg = integrate_cycle_strain(sr_curve, start, stop, dt)
 		strain_curve[start:stop + 1] = seg
-		if atrial:
-			local_min = cycle_min_index(seg)
-			if local_min is None:
-				min_idx.append(None)
-				cycle_min = np.nan
-			else:
-				min_idx.append(start + local_min)
-				cycle_min = float(strain_curve[start + local_min])
-			res_stop = min(diastole_half_index(cycle), stop)
-			res_seg = strain_curve[start:res_stop + 1]
-			local = peak_systolic_strain_index(res_seg, atrial=True)
-			if local is None or not np.isfinite(cycle_min):
-				reservoir_idx.append(None)
-				reservoir_vals.append(np.nan)
-			else:
-				idx = start + local
-				reservoir_idx.append(idx)
-				reservoir_vals.append(float(strain_curve[idx] - cycle_min))
-			plat, plat_idx = contractile_plateau_strain(strain_curve, cycle, frame_rate)
-			contractile_idx.append(plat_idx)
-			if np.isfinite(plat) and np.isfinite(cycle_min):
-				contractile_vals.append(float(plat - cycle_min))
-			else:
-				contractile_vals.append(np.nan)
-			if np.isfinite(reservoir_vals[-1]) and np.isfinite(contractile_vals[-1]):
-				conduit_vals.append(float(reservoir_vals[-1] - contractile_vals[-1]))
-			else:
-				conduit_vals.append(np.nan)
-			peak_idx.append(reservoir_idx[-1])
-			peak_vals.append(reservoir_vals[-1])
-			continue
-		local = peak_systolic_strain_index(seg, atrial=False)
-		if local is None:
-			peak_idx.append(None)
-			peak_vals.append(np.nan)
+		if positive_peak:
+			local_ref = cycle_min_index(seg)
+		else:
+			local_ref = cycle_max_index(seg)
+		if local_ref is None:
+			ref_idx.append(None)
+			cycle_ref = np.nan
+		else:
+			ref_idx.append(start + local_ref)
+			cycle_ref = float(strain_curve[start + local_ref])
+		peak_stop = min(diastole_half_index(cycle), stop)
+		peak_seg = strain_curve[start:peak_stop + 1]
+		local = strain_peak_index(peak_seg, positive_peak)
+		if local is None or not np.isfinite(cycle_ref):
+			s_idx.append(None)
+			s_vals.append(np.nan)
 		else:
 			idx = start + local
-			peak_idx.append(idx)
-			peak_vals.append(float(strain_curve[idx]))
-		reservoir_idx.append(None)
-		reservoir_vals.append(np.nan)
-		contractile_idx.append(None)
-		contractile_vals.append(np.nan)
-		conduit_vals.append(np.nan)
-		min_idx.append(None)
+			s_idx.append(idx)
+			s_vals.append(float(strain_curve[idx] - cycle_ref))
+		plat, plat_idx = contractile_plateau_strain(strain_curve, cycle, frame_rate)
+		a_idx.append(plat_idx)
+		if np.isfinite(plat) and np.isfinite(cycle_ref):
+			a_vals.append(float(plat - cycle_ref))
+		else:
+			a_vals.append(np.nan)
+		if np.isfinite(s_vals[-1]) and np.isfinite(a_vals[-1]):
+			e_vals.append(float(s_vals[-1] - a_vals[-1]))
+		else:
+			e_vals.append(np.nan)
 	return {
 		'strain_curve': strain_curve,
-		'peak_idx': peak_idx,
-		'peak_vals': peak_vals,
-		'reservoir_idx': reservoir_idx,
-		'reservoir_vals': reservoir_vals,
-		'contractile_idx': contractile_idx,
-		'contractile_vals': contractile_vals,
-		'conduit_vals': conduit_vals,
-		'min_idx': min_idx,
+		's_idx': s_idx,
+		's_vals': s_vals,
+		'a_idx': a_idx,
+		'a_vals': a_vals,
+		'e_vals': e_vals,
+		'ref_idx': ref_idx,
+		'positive_peak': bool(positive_peak),
 	}
 
 
@@ -660,9 +721,14 @@ def analyze_component(comp, mean_curve, cycles, peak_thres=0.1, min_dist=2,
 		sys_sign = 1
 		dia_sign = -1
 	else:
-		# Ventricular total, radial, and longitudinal systolic shortening is negative.
+		# Ventricular total and longitudinal systolic shortening is negative.
 		sys_sign = -1
 		dia_sign = 1
+	if comp == 'rad':
+		# Radial strain rate has the opposite sign: ventricular s is positive,
+		# atrial s is negative.
+		sys_sign = -sys_sign
+		dia_sign = -dia_sign
 	cycle_peaks = pick_cycle_peaks(
 		filt, filt, cycles, peak_thres=peak_thres, min_dist=min_dist,
 		sys_sign=sys_sign, dia_sign=dia_sign)
@@ -679,22 +745,17 @@ def analyze_component(comp, mean_curve, cycles, peak_thres=0.1, min_dist=2,
 		metrics[f'mean_{key}_strain_rate'] = mean
 		metrics[f'median_{key}_strain_rate'] = median
 		cycle_sr[key] = [float(v) for v in values[key]]
-	strain_info = cycle_strain_curves(filt, cycles, frame_rate, atrial=atrial)
-	if atrial:
-		for name, vals in (
-			('reservoir_strain', strain_info['reservoir_vals']),
-			('contractile_strain', strain_info['contractile_vals']),
-			('conduit_strain', strain_info['conduit_vals']),
-		):
-			peak, mean, median = aggregate_cycles(vals)
-			metrics[f'peak_{name}'] = peak
-			metrics[f'mean_{name}'] = mean
-			metrics[f'median_{name}'] = median
-	else:
-		peak, mean, median = aggregate_cycles(strain_info['peak_vals'])
-		metrics['peak_systolic_strain'] = peak
-		metrics['mean_peak_systolic_strain'] = mean
-		metrics['median_peak_systolic_strain'] = median
+	strain_info = cycle_strain_curves(
+		filt, cycles, frame_rate, atrial=atrial, comp=comp)
+	for key, vals in (
+		('s_strain', strain_info['s_vals']),
+		('e_strain', strain_info['e_vals']),
+		('a_strain', strain_info['a_vals']),
+	):
+		peak, mean, median = aggregate_cycles(vals)
+		metrics[f'peak_{key}'] = peak
+		metrics[f'mean_{key}'] = mean
+		metrics[f'median_{key}'] = median
 	metrics['n_cycles'] = len(cycle_peaks)
 	plot_data = {
 		'mean_curve': filt,
@@ -702,15 +763,14 @@ def analyze_component(comp, mean_curve, cycles, peak_thres=0.1, min_dist=2,
 		'sys_sign': sys_sign,
 		'cycle_strain_rate': cycle_sr,
 		'strain_curve': strain_info['strain_curve'],
-		'strain_peak_idx': strain_info['peak_idx'],
-		'cycle_peak_systolic_strain': [float(v) for v in strain_info['peak_vals']],
-		'reservoir_idx': strain_info['reservoir_idx'],
-		'contractile_idx': strain_info['contractile_idx'],
-		'min_idx': strain_info['min_idx'],
-		'cycle_reservoir_strain': [float(v) for v in strain_info['reservoir_vals']],
-		'cycle_contractile_strain': [float(v) for v in strain_info['contractile_vals']],
-		'cycle_conduit_strain': [float(v) for v in strain_info['conduit_vals']],
+		's_idx': strain_info['s_idx'],
+		'a_idx': strain_info['a_idx'],
+		'ref_idx': strain_info['ref_idx'],
+		'cycle_s_strain': [float(v) for v in strain_info['s_vals']],
+		'cycle_e_strain': [float(v) for v in strain_info['e_vals']],
+		'cycle_a_strain': [float(v) for v in strain_info['a_vals']],
 		'atrial': bool(atrial),
+		'positive_peak': bool(strain_info['positive_peak']),
 	}
 	return metrics, plot_data
 
@@ -725,34 +785,34 @@ def _shade_cycles(ax, x, cycles, nframes, legend=False):
 				   label='Diastole' if (legend and i == 0) else None)
 
 
-def _annotate_atrial_strain(ax, x, pdata, cycles):
-	"""Mark atrial reservoir and contractile distances with dashed lines and arrows."""
+def _annotate_strain(ax, x, pdata, cycles):
+	"""Mark s and a strain distances with dashed lines and arrows."""
 	strain = np.asarray(pdata['strain_curve'], dtype=np.float64)
-	min_idx = pdata.get('min_idx', [])
-	res_idx = pdata.get('reservoir_idx', [])
-	plat_idx = pdata.get('contractile_idx', [])
-	n = min(len(cycles), len(min_idx), len(res_idx), len(plat_idx))
+	ref_idx = pdata.get('ref_idx', [])
+	s_idx = pdata.get('s_idx', [])
+	a_idx = pdata.get('a_idx', [])
+	n = min(len(cycles), len(ref_idx), len(s_idx), len(a_idx))
 	for i in range(n):
-		if min_idx[i] is None or res_idx[i] is None or plat_idx[i] is None:
+		if ref_idx[i] is None or s_idx[i] is None or a_idx[i] is None:
 			continue
 		start = int(cycles[i]['sys'][0])
 		stop = int(cycles[i]['dia'][1])
-		i_min = int(min_idx[i])
-		i_res = int(res_idx[i])
-		i_plat = int(plat_idx[i])
-		y_min = float(strain[i_min])
-		y_res = float(strain[i_res])
-		y_plat = float(strain[i_plat])
-		if not (np.isfinite(y_min) and np.isfinite(y_res) and np.isfinite(y_plat)):
+		i_ref = int(ref_idx[i])
+		i_s = int(s_idx[i])
+		i_a = int(a_idx[i])
+		y_ref = float(strain[i_ref])
+		y_s = float(strain[i_s])
+		y_a = float(strain[i_a])
+		if not (np.isfinite(y_ref) and np.isfinite(y_s) and np.isfinite(y_a)):
 			continue
-		ax.hlines(y_min, x[start], x[stop], linestyles='dashed', colors='0.35', lw=0.8)
-		ax.hlines(y_res, x[start], x[stop], linestyles='dashed', colors='r', lw=0.8)
-		ax.hlines(y_plat, x[start], x[stop], linestyles='dashed', colors='b', lw=0.8)
+		ax.hlines(y_ref, x[start], x[stop], linestyles='dashed', colors='0.35', lw=0.8)
+		ax.hlines(y_s, x[start], x[stop], linestyles='dashed', colors='r', lw=0.8)
+		ax.hlines(y_a, x[start], x[stop], linestyles='dashed', colors='b', lw=0.8)
 		ax.annotate(
-			'', xy=(x[i_res], y_res), xytext=(x[i_res], y_min),
+			'', xy=(x[i_s], y_s), xytext=(x[i_s], y_ref),
 			arrowprops=dict(arrowstyle='<->', color='r', lw=1.0))
 		ax.annotate(
-			'', xy=(x[i_plat], y_plat), xytext=(x[i_plat], y_min),
+			'', xy=(x[i_a], y_a), xytext=(x[i_a], y_ref),
 			arrowprops=dict(arrowstyle='<->', color='b', lw=1.0))
 
 
@@ -782,18 +842,13 @@ def plot_segment_derived(ds, label, segment, plot_data, cycles, save_path):
 		ax_st = axes[1][j]
 		_shade_cycles(ax_st, x, cycles, ds.nframes, legend=(j == 0))
 		ax_st.plot(x, pdata['strain_curve'], 'k-', label='strain')
-		if pdata.get('atrial'):
-			_annotate_atrial_strain(ax_st, x, pdata, cycles)
-			res_idx = [int(i) for i in pdata['reservoir_idx'] if i is not None]
-			if res_idx:
-				ax_st.plot(x[res_idx], pdata['strain_curve'][res_idx], 'r+', ms=10, label='reservoir')
-			plat_idx = [int(i) for i in pdata['contractile_idx'] if i is not None]
-			if plat_idx:
-				ax_st.plot(x[plat_idx], pdata['strain_curve'][plat_idx], 'b+', ms=10, label='contractile')
-		else:
-			idx = [int(i) for i in pdata['strain_peak_idx'] if i is not None]
-			if idx:
-				ax_st.plot(x[idx], pdata['strain_curve'][idx], 'r+', ms=10, label='peak systolic')
+		_annotate_strain(ax_st, x, pdata, cycles)
+		s_idx = [int(i) for i in pdata['s_idx'] if i is not None]
+		if s_idx:
+			ax_st.plot(x[s_idx], pdata['strain_curve'][s_idx], 'r+', ms=10, label='s')
+		a_idx = [int(i) for i in pdata['a_idx'] if i is not None]
+		if a_idx:
+			ax_st.plot(x[a_idx], pdata['strain_curve'][a_idx], 'b+', ms=10, label='a')
 		ax_st.axhline(0, color='0.5', lw=0.5)
 		ax_st.set_ylabel('strain')
 		ax_st.set_title(f'{segment.capitalize()} {label.upper()} {COMPONENT_TITLES[comp]} strain')
@@ -849,18 +904,17 @@ def analyze_label(ds, label, cycles, plot_dir, peak_thres=0.1, min_dist=2,
 				seg_plot_data[comp] = plot_data
 				for key, value in metrics.items():
 					result[f'{label}_{segment}_{comp}_{key}'] = value
+			if 'rad' in seg_plot_data and 'long' in seg_plot_data:
+				result.update(rl_ratio_columns(
+					label, segment, seg_plot_data['rad'], seg_plot_data['long']))
 			details.setdefault('cycle_strain_rate', {})[segment] = {
 				comp: seg_plot_data[comp]['cycle_strain_rate'] for comp in seg_plot_data}
-			if label in ('ra', 'la'):
-				details.setdefault('cycle_reservoir_strain', {})[segment] = {
-					comp: seg_plot_data[comp]['cycle_reservoir_strain'] for comp in seg_plot_data}
-				details.setdefault('cycle_contractile_strain', {})[segment] = {
-					comp: seg_plot_data[comp]['cycle_contractile_strain'] for comp in seg_plot_data}
-				details.setdefault('cycle_conduit_strain', {})[segment] = {
-					comp: seg_plot_data[comp]['cycle_conduit_strain'] for comp in seg_plot_data}
-			else:
-				details.setdefault('cycle_peak_systolic_strain', {})[segment] = {
-					comp: seg_plot_data[comp]['cycle_peak_systolic_strain'] for comp in seg_plot_data}
+			details.setdefault('cycle_s_strain', {})[segment] = {
+				comp: seg_plot_data[comp]['cycle_s_strain'] for comp in seg_plot_data}
+			details.setdefault('cycle_e_strain', {})[segment] = {
+				comp: seg_plot_data[comp]['cycle_e_strain'] for comp in seg_plot_data}
+			details.setdefault('cycle_a_strain', {})[segment] = {
+				comp: seg_plot_data[comp]['cycle_a_strain'] for comp in seg_plot_data}
 			details.setdefault('mean_curves', {})[segment] = {
 				comp: [float(v) for v in seg_curves[comp]] for comp in COMPONENTS}
 		except Exception:
@@ -870,15 +924,12 @@ def analyze_label(ds, label, cycles, plot_dir, peak_thres=0.1, min_dist=2,
 				for key in PEAK_KEYS:
 					for stat in ('peak', 'mean', 'median'):
 						result[f'{label}_{segment}_{comp}_{stat}_{key}_strain_rate'] = np.nan
-				if label in ('ra', 'la'):
-					for metric in ('reservoir_strain', 'contractile_strain', 'conduit_strain'):
-						for stat in ('peak', 'mean', 'median'):
-							result[f'{label}_{segment}_{comp}_{stat}_{metric}'] = np.nan
-				else:
-					result[f'{label}_{segment}_{comp}_peak_systolic_strain'] = np.nan
-					result[f'{label}_{segment}_{comp}_mean_peak_systolic_strain'] = np.nan
-					result[f'{label}_{segment}_{comp}_median_peak_systolic_strain'] = np.nan
+				for key in PEAK_KEYS:
+					for stat in ('peak', 'mean', 'median'):
+						result[f'{label}_{segment}_{comp}_{stat}_{key}_strain'] = np.nan
 				result[f'{label}_{segment}_{comp}_n_cycles'] = 0
+			for col in rl_column_names(label, segment):
+				result[col] = np.nan
 			continue
 		if save_plots:
 			try:
@@ -947,6 +998,8 @@ def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr
 		if verbose:
 			print(f'Processing file {i + 1}/{len(file_list)}: {filepath}')
 		ds = None
+		label_results = {}
+		abort_file = False
 		try:
 			for label in label_list:
 				save_subdir = os.path.join(save_dir, label + '_derived')
@@ -958,6 +1011,9 @@ def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr
 				if os.path.exists(save_path) and not recalculate:
 					if verbose:
 						print(f'{save_path} already exists, skipping!')
+					loaded = _load_result_pkl(save_path)
+					if loaded is not None:
+						label_results[label] = loaded
 					continue
 				try:
 					if ds is None:
@@ -965,12 +1021,14 @@ def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr
 					if not ds.RTimePresent:
 						print('ERROR no R time metadata present! Skipping')
 						no_rtime_list.append(filepath)
+						abort_file = True
 						break
 					cycles = cardiac_cycles_by_RTime(ds, rr_sys_ratio=rr_sys_ratio, verbose=verbose)
 					if len(cycles) == 0:
 						print('ERROR no cardiac cycles found! Skipping')
 						if filepath not in error_list:
 							error_list.append(filepath)
+						abort_file = True
 						break
 					if verbose:
 						print(f'Analyzing {label} mean curve...')
@@ -984,6 +1042,7 @@ def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr
 					result['label'] = label
 					result['_details'] = details
 					_atomic_pkl_dump(result, save_path)
+					label_results[label] = result
 					if verbose:
 						print(f'Saved {save_path}')
 				except Exception:
@@ -992,6 +1051,14 @@ def analyze_hdf5_folder(hdf5_folder, save_dir, label_list, recalculate=False, rr
 					if filepath not in error_list:
 						error_list.append(filepath)
 				gc.collect()
+			if not abort_file:
+				try:
+					save_file_coupling(
+						save_dir, filename, label_results, label_list,
+						recalculate=recalculate, verbose=verbose)
+				except Exception:
+					traceback.print_exc()
+					print(f'ERROR computing coupling for {filepath}')
 		except Exception:
 			traceback.print_exc()
 			print(f'An error occurs processing this hdf5 file: {filepath}')
@@ -1045,16 +1112,16 @@ def _master_rows(save_dir, label_list):
 						for stat in ('peak', 'mean', 'median'):
 							row[f'{stat}_{key}_strain_rate'] = data.get(
 								f'{label}_{segment}_{comp}_{stat}_{key}_strain_rate', np.nan)
-					row['peak_systolic_strain'] = data.get(
-						f'{label}_{segment}_{comp}_peak_systolic_strain', np.nan)
-					row['mean_peak_systolic_strain'] = data.get(
-						f'{label}_{segment}_{comp}_mean_peak_systolic_strain', np.nan)
-					row['median_peak_systolic_strain'] = data.get(
-						f'{label}_{segment}_{comp}_median_peak_systolic_strain', np.nan)
-					for metric in ('reservoir_strain', 'contractile_strain', 'conduit_strain'):
+					for key in PEAK_KEYS:
 						for stat in ('peak', 'mean', 'median'):
-							row[f'{stat}_{metric}'] = data.get(
-								f'{label}_{segment}_{comp}_{stat}_{metric}', np.nan)
+							row[f'{stat}_{key}_strain'] = data.get(
+								f'{label}_{segment}_{comp}_{stat}_{key}_strain', np.nan)
+					for kind in ('sr', 'strain'):
+						for key in PEAK_KEYS:
+							row[f'rl_ratio_{kind}_mean_{key}'] = data.get(
+								f'{label}_{segment}_rl_ratio_{kind}_mean_{key}', np.nan)
+							row[f'rl_ratio_{kind}_median_{key}'] = data.get(
+								f'{label}_{segment}_rl_ratio_{kind}_median_{key}', np.nan)
 					rows.append(row)
 	return rows
 
@@ -1069,6 +1136,114 @@ def aggregate_master_csv(label_list, save_dir):
 	print(f'Saving master csv as {csv_path} ({df.height} rows, {df.width} columns)')
 	df.write_csv(csv_path)
 	return csv_path
+
+
+def _details_of(result):
+	if not isinstance(result, dict):
+		return {}
+	details = result.get('_details')
+	return details if isinstance(details, dict) else {}
+
+
+def coupling_column_names(pair):
+	cols = []
+	for kind in ('sr', 'strain'):
+		for comp in COMPONENTS:
+			for key in PEAK_KEYS:
+				cols += [f'{pair}_{comp}_{kind}_ratio_mean_{key}', f'{pair}_{comp}_{kind}_ratio_median_{key}']
+	return cols
+
+
+def _global_cycle_map(details, kind):
+	if kind == 'sr':
+		return (details.get('cycle_strain_rate') or {}).get('global') or {}
+	out = {}
+	for key in PEAK_KEYS:
+		seg = (details.get(f'cycle_{key}_strain') or {}).get('global') or {}
+		out[key] = seg
+	return out
+
+
+def coupling_pair_metrics(num_details, den_details, pair):
+	"""Ventricle-over-atrium magnitude s/e/a ratios for strain rate and strain."""
+	num_details = num_details or {}
+	den_details = den_details or {}
+	result = {col: np.nan for col in coupling_column_names(pair)}
+	for kind in ('sr', 'strain'):
+		num_map = _global_cycle_map(num_details, kind)
+		den_map = _global_cycle_map(den_details, kind)
+		for comp in COMPONENTS:
+			if kind == 'sr':
+				if comp not in num_map or comp not in den_map:
+					continue
+				for key in PEAK_KEYS:
+					mean, median = mean_median(paired_ratio(
+						num_map[comp].get(key, []), den_map[comp].get(key, [])))
+					result[f'{pair}_{comp}_{kind}_ratio_mean_{key}'] = mean
+					result[f'{pair}_{comp}_{kind}_ratio_median_{key}'] = median
+			else:
+				for key in PEAK_KEYS:
+					num_comp = (num_map.get(key) or {}).get(comp, [])
+					den_comp = (den_map.get(key) or {}).get(comp, [])
+					mean, median = mean_median(paired_ratio(num_comp, den_comp))
+					result[f'{pair}_{comp}_{kind}_ratio_mean_{key}'] = mean
+					result[f'{pair}_{comp}_{kind}_ratio_median_{key}'] = median
+	return result
+
+
+def save_file_coupling(save_dir, filename, label_results, label_list, recalculate=False, verbose=True):
+	"""Write one strain coupling pickle for the pairs present in label_list."""
+	pairs = [(num, den) for num, den in COUPLING_PAIRS if num in label_list and den in label_list]
+	if len(pairs) == 0:
+		return
+	stem = filename[:-5] if filename.lower().endswith('.hdf5') else os.path.splitext(filename)[0]
+	pkl_dir = os.path.join(save_dir, 'sr_coupling_derived', 'pkl_files')
+	safe_makedir(pkl_dir)
+	save_path = os.path.join(pkl_dir, stem + '_coupling.pkl')
+	if os.path.exists(save_path) and not recalculate:
+		if verbose:
+			print(f'{save_path} already exists, skipping!')
+		return
+	result = {'Filename': filename}
+	for num, den in pairs:
+		pair = f'{num}_{den}'
+		num_details = _details_of(label_results.get(num))
+		den_details = _details_of(label_results.get(den))
+		result.update(coupling_pair_metrics(num_details, den_details, pair))
+	_atomic_pkl_dump(result, save_path)
+	if verbose:
+		print(f'Saved coupling metrics to {save_path}')
+
+
+def _rows_from_pkl_dir(pkl_dir):
+	rows = []
+	for filename in sorted(os.listdir(pkl_dir)):
+		if not filename.endswith('.pkl') or filename.startswith('._'):
+			continue
+		data = _load_result_pkl(os.path.join(pkl_dir, filename))
+		if data is None:
+			continue
+		rows.append({k: (float(v) if isinstance(v, (np.floating, np.integer)) else v)
+					 for k, v in data.items() if not str(k).startswith('_')})
+	return rows
+
+
+def aggregate_coupling(save_dir):
+	pkl_dir = os.path.join(save_dir, 'sr_coupling_derived', 'pkl_files')
+	csv_dir = os.path.join(save_dir, 'sr_coupling_derived', 'csv')
+	if not os.path.isdir(pkl_dir):
+		print('No strain coupling pkl directory, skipping')
+		return
+	safe_makedir(csv_dir)
+	data_list = _rows_from_pkl_dir(pkl_dir)
+	if len(data_list) == 0:
+		print('No strain coupling data')
+		return
+	df = pl.from_dicts(data_list, infer_schema_length=None)
+	df = df.select(['Filename'] + [c for c in df.columns if c != 'Filename'])
+	csv_path = os.path.join(csv_dir, 'sr_coupling_derived_data.csv')
+	print(f'Saving csv file as {csv_path} ({df.height} rows, {df.width} columns)')
+	df.write_csv(csv_path)
 
 
 def parse_args(argv=None):
@@ -1088,7 +1263,7 @@ def parse_args(argv=None):
 	parser.add_argument('--nchunks', type=int, default=1, help='Split the HDF5 list into this many chunks')
 	parser.add_argument('--chunk-index', type=int, default=0, help='Chunk to process, from 0 to nchunks-1')
 	parser.add_argument('--aggregate-only', action='store_true',
-						help='Rebuild master_strain_rate.csv from existing pickles')
+						help='Rebuild master_strain_rate.csv and strain coupling CSV from existing pickles')
 	return parser.parse_args(argv)
 
 
@@ -1096,6 +1271,7 @@ if __name__ == '__main__':
 	args = parse_args()
 	if args.aggregate_only:
 		aggregate_master_csv(args.labels, args.output_folder)
+		aggregate_coupling(args.output_folder)
 	else:
 		hdf5_folder = args.hdf5_folder or os.path.join(args.output_folder, 'hdf5_files')
 		analyze_hdf5_folder(
@@ -1114,3 +1290,4 @@ if __name__ == '__main__':
 		)
 		if args.nchunks == 1:
 			aggregate_master_csv(args.labels, args.output_folder)
+			aggregate_coupling(args.output_folder)
